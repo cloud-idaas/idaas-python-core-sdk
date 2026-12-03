@@ -673,8 +673,8 @@ class TestCachedResultSupplierEdgeCases(unittest.TestCase):
         result = supplier.get()
         self.assertEqual(result, "initial")
 
-    def test_prefetch_strategy_none_with_prefetch_time_raises_error(self):
-        """Test that prefetch_strategy=None with prefetch time raises AttributeError"""
+    def test_legacy_prefetch_without_strategy_returns_cached_value(self):
+        """Legacy values stay readable when the caller leaves prefetch disabled."""
         current_time = [datetime(2024, 1, 1, 12, 0, 0)]
 
         def custom_clock():
@@ -698,9 +698,7 @@ class TestCachedResultSupplierEdgeCases(unittest.TestCase):
         # Move time past prefetch time
         current_time[0] = datetime(2024, 1, 1, 13, 0, 0)
 
-        # Should raise AttributeError when trying to prefetch with None strategy
-        with self.assertRaises(AttributeError):
-            supplier.get()
+        self.assertEqual(supplier.get(), "initial")
 
     def test_jitter_time_with_zero_range(self):
         """Test jitter_time when JITTER_RANGE is zero"""
