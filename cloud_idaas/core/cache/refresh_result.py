@@ -5,7 +5,7 @@ This module provides a result class encapsulating the cache value
 and related expiration time and prefetch time information.
 """
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Generic, Optional, TypeVar
 
 T = TypeVar("T")
@@ -20,7 +20,10 @@ class RefreshResult(Generic[T]):
         T: Type of the cached value
     """
 
-    def __init__(self, value: T, stale_time: Optional[datetime] = None, prefetch_time: Optional[datetime] = None):
+    def __init__(
+        self, value: T, stale_time: Optional[datetime] = None, prefetch_time: Optional[datetime] = None,
+        *, expires_at: Optional[datetime] = None,
+    ):
         """
         Constructs a new RefreshResult instance.
 
@@ -29,6 +32,7 @@ class RefreshResult(Generic[T]):
             stale_time: Expiration time, after which all threads will block waiting for update.
             prefetch_time: Prefetch time, after which prefetch operation will be triggered.
         """
+        self._expires_at = expires_at
         self._value = value
         self._stale_time = stale_time
         self._prefetch_time = prefetch_time
@@ -48,6 +52,23 @@ class RefreshResult(Generic[T]):
         """Gets the prefetch time."""
         return self._prefetch_time
 
+    @property
+    def expires_at(self) -> Optional[datetime]:
+        """Hard expiration, if supplied by the issuer."""
+        return self._expires_at
+
+    @classmethod
+    def from_expiration(cls, value: T, now: datetime, expires_at: datetime) -> "RefreshResult[T]":
+        """Schedule refresh from timezone-aware timestamps, raising ValueError for an invalid lifetime."""
+        if now.utcoffset() is None or expires_at.utcoffset() is None:
+            raise ValueError("now and expires_at must be timezone-aware")
+        now = now.astimezone(timezone.utc)
+        expires_at = expires_at.astimezone(timezone.utc)
+        remaining = expires_at - now
+        if remaining <= timedelta(0):
+            raise ValueError("Credential has already expired")
+        return cls(value, expires_at - remaining / 5, expires_at - remaining / 3, expires_at=expires_at)
+
     def __eq__(self, other) -> bool:
         """Check equality with another RefreshResult."""
         if not isinstance(other, RefreshResult):
@@ -56,11 +77,12 @@ class RefreshResult(Generic[T]):
             self._value == other._value
             and self._stale_time == other._stale_time
             and self._prefetch_time == other._prefetch_time
+            and self._expires_at == other._expires_at
         )
 
     def __hash__(self) -> int:
         """Get hash of this RefreshResult."""
-        return hash((self._value, self._stale_time, self._prefetch_time))
+        return hash((self._value, self._stale_time, self._prefetch_time, self._expires_at))
 
     def __repr__(self) -> str:
         """String representation of this RefreshResult."""

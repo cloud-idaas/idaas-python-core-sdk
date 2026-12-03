@@ -9,7 +9,8 @@ import random
 import threading
 import time
 import urllib.parse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Optional
 
 from cloud_idaas.core.exceptions import CredentialException, EncodingException
@@ -54,6 +55,29 @@ class RequestUtil:
             return datetime.strptime(date_str, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
         except ValueError as e:
             raise CredentialException(error_message=f"Failed to parse date: {e}") from e
+
+    @staticmethod
+    def get_pam_sts_expiration(vendor_expiration: str, envelope: dict) -> datetime:
+        """Resolve the deadline for the Alibaba Cloud, AWS and Tencent Cloud PAM adapters.
+
+        The vendor timestamp is required. The optional PAM expiry may shorten the
+        vendor deadline, which remains the bound if the PAM expiry is omitted.
+        """
+        if not isinstance(vendor_expiration, str) or not vendor_expiration:
+            raise CredentialException(error_message="Missing or invalid vendor STS expiration")
+        vendor = RequestUtil.get_utc_date(vendor_expiration)
+        seconds = envelope.get("accessCredentialExpiresAt")
+        if seconds is None:
+            return vendor
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, Decimal)):
+            raise CredentialException(error_message="Invalid PAM credential expiration")
+        # Reject malformed or unrepresentable timestamps before converting large decimals.
+        if isinstance(seconds, Decimal) and not seconds.is_finite():
+            raise CredentialException(error_message="Invalid PAM credential expiration")
+        if not 0 < seconds <= 253402300799 or seconds != int(seconds):
+            raise CredentialException(error_message="Invalid PAM credential expiration")
+        epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+        return min(vendor, epoch + timedelta(seconds=int(seconds)))
 
     @staticmethod
     def get_unique_nonce() -> str:
