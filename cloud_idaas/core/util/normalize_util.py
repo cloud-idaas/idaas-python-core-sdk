@@ -1,3 +1,5 @@
+from typing import Optional
+
 from cloud_idaas.core.config.idaas_client_config import IDaaSClientConfig
 from cloud_idaas.core.constants import HttpConstants
 
@@ -25,7 +27,7 @@ class NormalizeUtil:
         config.openapi_endpoint = NormalizeUtil._convert_to_https(config.openapi_endpoint)
 
     @staticmethod
-    def _convert_to_https(endpoint: str) -> str:
+    def _convert_to_https(endpoint: Optional[str]) -> Optional[str]:
         """
         Convert an endpoint URL to use HTTPS scheme.
 

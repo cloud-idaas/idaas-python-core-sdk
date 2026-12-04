@@ -85,13 +85,14 @@ class TestOAuth2TokenUtilTokenExchange(unittest.TestCase):
             mock_response.body = json.dumps(
                 {
                     "access_token": "exchanged_access_token",
+                    "scope": "api://test|read",
                     "token_type": "Bearer",
                     "expires_in": 3600,
                     "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
                 }
             )
             mock_http_client.send.return_value = mock_response
-            mock_factory.get_default_http_client.return_value = mock_http_client
+            mock_factory.send.return_value = mock_response
 
             result = OAuth2TokenUtil.token_exchange_with_client_secret_basic(
                 client_id=self.client_id,
@@ -218,13 +219,14 @@ class TestOAuth2TokenUtilTokenExchange(unittest.TestCase):
             mock_response.body = json.dumps(
                 {
                     "access_token": "exchanged_access_token",
+                    "scope": "api://test|read",
                     "token_type": "Bearer",
                     "expires_in": 3600,
                     "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
                 }
             )
             mock_http_client.send.return_value = mock_response
-            mock_factory.get_default_http_client.return_value = mock_http_client
+            mock_factory.send.return_value = mock_response
 
             result = OAuth2TokenUtil.token_exchange_with_client_secret_basic(
                 client_id=self.client_id,

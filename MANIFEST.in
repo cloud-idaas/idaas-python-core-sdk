@@ -1,10 +1,16 @@
 # Include essential files
 include README.md
+include README_zh.md
+include CHANGELOG.md
+include CONTRIBUTING.md
+include SECURITY.md
+recursive-include docs *.md
 include LICENSE
 include pyproject.toml
 
 # Include all Python files in the cloud_idaas package
 recursive-include cloud_idaas *.py
+include cloud_idaas/core/py.typed
 
 # Exclude development and build artifacts
 exclude .gitignore
@@ -13,6 +19,10 @@ exclude uv.lock
 exclude MANIFEST.in
 recursive-exclude tests *
 recursive-exclude samples *
+include samples/human-federation.example.json
+include samples/human_federation.py
+include samples/client_secret_authentication.py
+include samples/token_exchange_with_client_secret_authentication.py
 recursive-exclude .github *
 recursive-exclude .vscode *
 recursive-exclude .ruff_cache *

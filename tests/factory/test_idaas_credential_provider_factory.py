@@ -36,6 +36,7 @@ class TestIDaaSCredentialProviderFactory(unittest.TestCase):
     def test_init_with_config(self):
         """Test initialization with configuration"""
         config = IDaaSClientConfig()
+        config.scope = "api|read"
         config.idaas_instance_id = "test-instance"
         config.client_id = "test-client"
         config.issuer = "https://example.com"
@@ -55,6 +56,7 @@ class TestIDaaSCredentialProviderFactory(unittest.TestCase):
     def test_reset(self):
         """Test factory reset"""
         config = IDaaSClientConfig()
+        config.scope = "api|read"
         config.idaas_instance_id = "test-instance"
         config.client_id = "test-client"
         config.issuer = "https://example.com"
@@ -76,6 +78,7 @@ class TestIDaaSCredentialProviderFactory(unittest.TestCase):
     def test_get_idaas_instance_id_after_init(self):
         """Test get_idaas_instance_id after initialization"""
         config = IDaaSClientConfig()
+        config.scope = "api|read"
         config.idaas_instance_id = "test-instance"
         config.client_id = "test-client"
         config.issuer = "https://example.com"
@@ -94,6 +97,7 @@ class TestIDaaSCredentialProviderFactory(unittest.TestCase):
     def test_get_developer_api_endpoint_after_init(self):
         """Test get_developer_api_endpoint after initialization"""
         config = IDaaSClientConfig()
+        config.scope = "api|read"
         config.idaas_instance_id = "test-instance"
         config.client_id = "test-client"
         config.issuer = "https://example.com"
@@ -112,6 +116,7 @@ class TestIDaaSCredentialProviderFactory(unittest.TestCase):
     def test_get_http_config_after_init(self):
         """Test get_http_config after initialization"""
         config = IDaaSClientConfig()
+        config.scope = "api|read"
         config.idaas_instance_id = "test-instance"
         config.client_id = "test-client"
         config.issuer = "https://example.com"

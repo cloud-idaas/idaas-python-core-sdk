@@ -150,7 +150,8 @@ class TestRefreshResult(unittest.TestCase):
         result = RefreshResult(value, stale_time, prefetch_time)
         repr_str = repr(result)
 
-        self.assertIn("test_value", repr_str)
+        self.assertNotIn("test_value", repr_str)
+        self.assertIn("<redacted>", repr_str)
         self.assertIn("RefreshResult", repr_str)
         self.assertIn("stale_time", repr_str)
         self.assertIn("prefetch_time", repr_str)

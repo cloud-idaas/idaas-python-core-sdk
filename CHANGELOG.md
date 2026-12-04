@@ -1,0 +1,11 @@
+# 0.0.7b0（候选）
+
+- 人员联邦支持设备授权、交互提示回调和私有会话缓存。刷新令牌轮换时可恢复写盘，并保护其他进程更新的会话。
+- 文件和对象初始化都会获取默认 scope 的首个令牌。scope 须显式指定；同一组权限共享 Provider，工厂重置后须重新获取 Provider。
+- 新增 `failureMode`，支持 `STRICT` 和默认的 `LENIENT`，兼容旧配置字段。目标令牌按自身请求时间计算有效期，人员联邦收到目标端点明确的身份或授权拒绝时清除该目标令牌。
+- 令牌交换支持单次指定 scope、audience、actor、认证材料和扩展字段。返回值包含实际授予的 scope、令牌类型和有效期。
+- 支持进程内签名私钥轮换，修正了 PKCS#1 PEM 格式 RSA 私钥的加载。`PRIVATE_KEY_JWT` 支持 RS256、RS384、RS512，默认 RS256。PCA 校验叶子证书与私钥匹配，并接受 1～5 张中间证书。
+- AWS EC2 使用 IMDSv2 获取实例证明，Kubernetes 在重新认证时重读 ServiceAccount 令牌文件。Basic 认证通过 Authorization 请求头传送客户端身份及密钥。
+- 客户端支持自定义 HTTP 传输和 User-Agent。认证端点要求 HTTPS。HTTP 异常保留可用的错误码、请求 ID 和经脱敏的错误说明。
+
+升级与回滚步骤见[迁移说明](docs/migration-0.0.7b0.md)。

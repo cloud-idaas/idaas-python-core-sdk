@@ -1,4 +1,5 @@
 import re
+from typing import Optional
 
 from cloud_idaas.core.constants import ErrorCode
 from cloud_idaas.core.exceptions import ConfigException
@@ -10,7 +11,7 @@ class ScopeUtil:
     _SCOPE_PATTERN = re.compile(r"^[^|]+\|[^|]+$")
 
     @staticmethod
-    def split_scope(scope: str) -> list[str]:
+    def split_scope(scope: Optional[str]) -> list[str]:
         """
         Split a space-separated scope string into a list.
 
@@ -20,9 +21,15 @@ class ScopeUtil:
         Returns:
             A sorted list of scopes
         """
-        if not scope or not scope.strip():
+        if not isinstance(scope, str) or not scope.strip():
             return []
         return sorted(filter(None, (s.strip() for s in scope.split())))
+
+    @staticmethod
+    def canonical_scope(scope: Optional[str]) -> str:
+        """Validate scopes and return their sorted, unique representation."""
+        ScopeUtil.validate_scope(scope)
+        return " ".join(sorted(set(ScopeUtil.split_scope(scope))))
 
     @staticmethod
     def is_valid_scope(scope: str) -> bool:
@@ -40,7 +47,7 @@ class ScopeUtil:
         return bool(ScopeUtil._SCOPE_PATTERN.match(scope))
 
     @staticmethod
-    def validate_scope(scope: str) -> None:
+    def validate_scope(scope: Optional[str]) -> None:
         """
         Validate scope string format.
 
@@ -56,7 +63,7 @@ class ScopeUtil:
             ConfigException: If scope is empty, invalid format, or has multiple audiences.
 
         Examples:
-            - "api://target-service|read write" -> valid
+            - "api://target-service|read api://target-service|write" -> valid
             - "api://target-service|read" -> valid
             - "api://service1|read api://service2|write" -> raises ConfigException (multiple audiences)
             - "read write" -> raises ConfigException (missing audience)
@@ -68,7 +75,7 @@ class ScopeUtil:
         audiences = set()
         for item in scope_items:
             if not ScopeUtil.is_valid_scope(item):
-                raise ConfigException(ErrorCode.INVALID_SCOPE, f"Invalid scope: {item}")
+                raise ConfigException(ErrorCode.INVALID_SCOPE, "Invalid scope: expected audience|scope_value")
             audience = item.split("|")[0]
             audiences.add(audience)
 

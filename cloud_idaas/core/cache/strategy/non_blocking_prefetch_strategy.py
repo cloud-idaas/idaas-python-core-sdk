@@ -75,6 +75,7 @@ class NonBlockingPrefetchStrategy(PrefetchStrategy):
             value_updater()
         except Exception as exc:
             logger.warning("Background credential refresh failed (%s)", type(exc).__name__)
+            raise
         finally:
             self._currently_prefetching.clear()
             self._concurrent_refresh_lease.release()

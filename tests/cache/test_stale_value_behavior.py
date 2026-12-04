@@ -70,7 +70,7 @@ class TestStaleValueBehavior(unittest.TestCase):
     def test_enum_iteration(self):
         """Test iterating over enum members"""
         members = list(StaleValueBehavior)
-        self.assertEqual(len(members), 2)
+        self.assertEqual(len(members), 3)
         self.assertIn(StaleValueBehavior.STRICT, members)
         self.assertIn(StaleValueBehavior.ALLOW, members)
 

@@ -119,7 +119,6 @@ class TestErrResponse:
         """Test __repr__ method"""
         err = ErrResponse("invalid_request", "The request is invalid", "req-123")
         repr_str = repr(err)
-        assert "ErrResponse" in repr_str
         assert "invalid_request" in repr_str
         assert "The request is invalid" in repr_str
         assert "req-123" in repr_str
@@ -128,8 +127,7 @@ class TestErrResponse:
         """Test __repr__ method with empty response"""
         err = ErrResponse()
         repr_str = repr(err)
-        assert "ErrResponse" in repr_str
-        assert "None" in repr_str
+        assert repr_str == "ErrResponse(error=None, error_description=None, request_id=None)"
 
     def test_eq_equal(self):
         """Test __eq__ method with equal responses"""
@@ -401,9 +399,10 @@ class TestDeviceCodeResponse:
 
         repr_str = repr(response)
         assert "DeviceCodeResponse" in repr_str
-        assert "device-123" in repr_str
-        assert "ABCD-1234" in repr_str
-        assert "https://example.com/verify" in repr_str
+        assert "device-123" not in repr_str
+        assert "ABCD-1234" not in repr_str
+        assert "https://example.com/verify" not in repr_str
+        assert "<redacted>" in repr_str
         assert "1800" in repr_str
         assert "1234567890" in repr_str
         assert "5" in repr_str

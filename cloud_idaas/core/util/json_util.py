@@ -5,7 +5,7 @@ This module provides JSON serialization and deserialization utilities.
 """
 
 import json
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 T = TypeVar("T")
 
@@ -58,13 +58,10 @@ class JSONUtil:
         """
         try:
             data = json.loads(json_string)
-            if clazz is dict:
-                return data
-            # For simple classes, try to construct from dict
-            if hasattr(clazz, "from_dict"):
-                return clazz.from_dict(data)
-            # For simple types like dict, return as-is
-            return data
+            from_dict = getattr(clazz, "from_dict", None)
+            if callable(from_dict):
+                return cast(T, from_dict(data))
+            return cast(T, data)
         except (json.JSONDecodeError, ValueError) as e:
             raise ValueError(f"Failed to parse JSON: {e}") from e
 

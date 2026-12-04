@@ -84,8 +84,9 @@ class TestHttpRequest(unittest.TestCase):
 
         repr_str = repr(request)
         self.assertIn("HttpRequest", repr_str)
-        self.assertIn("https://example.com/api", repr_str)
-        self.assertIn("test body", repr_str)
+        self.assertNotIn("https://example.com/api", repr_str)
+        self.assertNotIn("test body", repr_str)
+        self.assertIn("<redacted>", repr_str)
 
     def test_repr_empty(self):
         """Test __repr__ method with empty request"""

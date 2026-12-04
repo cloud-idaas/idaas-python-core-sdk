@@ -5,9 +5,11 @@ This module provides an abstract base class for credential providers
 that support automatic credential refresh.
 """
 
-from typing import Generic, TypeVar
+from datetime import timedelta
+from typing import Generic, Optional, TypeVar
 
 from cloud_idaas.core.cache.cached_result_supplier import CachedResultSupplier
+from cloud_idaas.core.cache.prefetch_strategy import PrefetchStrategy
 from cloud_idaas.core.cache.refresh_result import RefreshResult
 from cloud_idaas.core.cache.stale_value_behavior import StaleValueBehavior
 from cloud_idaas.core.cache.strategy.non_blocking_prefetch_strategy import NonBlockingPrefetchStrategy
@@ -27,8 +29,11 @@ class AbstractRefreshedCredentialProvider(Generic[T]):
 
     def __init__(
         self,
-        async_credential_update_enabled: bool = False,
-        stale_value_behavior: StaleValueBehavior = StaleValueBehavior.STRICT,
+        async_credential_update_enabled: bool = True,
+        stale_value_behavior: StaleValueBehavior = StaleValueBehavior.LENIENT,
+        *,
+        share_refresh: bool = False,
+        shared_refresh_wait: Optional[timedelta] = None,
     ):
         """
         Initialize the abstract refreshed credential provider.
@@ -36,11 +41,14 @@ class AbstractRefreshedCredentialProvider(Generic[T]):
         Args:
             async_credential_update_enabled: Whether to enable async credential update.
             stale_value_behavior: Behavior when cached value is stale.
+            share_refresh: Share the result of an in-flight refresh with concurrent callers.
+            shared_refresh_wait: Optional wait budget for joining a shared refresh.
         """
         self._async_credential_update_enabled = async_credential_update_enabled
         self._stale_value_behavior = stale_value_behavior
 
         # Choose prefetch strategy based on async setting
+        prefetch_strategy: PrefetchStrategy
         if async_credential_update_enabled:
             prefetch_strategy = NonBlockingPrefetchStrategy()
         else:
@@ -51,6 +59,8 @@ class AbstractRefreshedCredentialProvider(Generic[T]):
             value_supplier=self._refresh_credential,
             prefetch_strategy=prefetch_strategy,
             stale_value_behavior=stale_value_behavior,
+            share_refresh=share_refresh,
+            shared_refresh_wait=shared_refresh_wait,
         )
 
     def is_async_credential_update_enabled(self) -> bool:
@@ -76,7 +86,7 @@ class AbstractRefreshedCredentialProvider(Generic[T]):
     def close(self) -> None:
         """Close any resources used by this provider."""
         if self._cached_result_supplier:
-            self._cached_result_supplier._prefetch_strategy.close()
+            self._cached_result_supplier.close()
 
     def __enter__(self):
         """Context manager entry."""

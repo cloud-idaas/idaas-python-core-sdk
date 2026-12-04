@@ -7,7 +7,7 @@ import time
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from cloud_idaas.core import CacheException, ConcurrentOperationException
+from cloud_idaas.core import CacheException
 from cloud_idaas.core.cache.cached_result_supplier import CachedResultSupplier
 from cloud_idaas.core.cache.refresh_result import RefreshResult
 from cloud_idaas.core.cache.stale_value_behavior import StaleValueBehavior
@@ -66,7 +66,7 @@ class TestCachedResultSupplier(unittest.TestCase):
         self.assertEqual(result1, initial_value)
         self.assertEqual(call_count[0], 1)
 
-        # Move time past stale time (need to account for jitter which adds up to 10 minutes)
+        # Move past the waiting threshold.
         current_time[0] = datetime(2024, 1, 1, 12, 15, 0)  # 15 minutes later
 
         # Second call - should refresh
@@ -98,15 +98,17 @@ class TestCachedResultSupplier(unittest.TestCase):
             stale_value_behavior=StaleValueBehavior.ALLOW,
         )
 
-        with self.assertRaises(ConcurrentOperationException):
+        with self.assertRaises(CacheException):
             supplier.get()
 
     def test_strict_stale_value_behavior(self):
         """Test STRICT stale value behavior (raises exception on refresh failure)"""
         from cloud_idaas.core import CacheException
 
+        failure = RuntimeError("private refresh details")
+
         def failing_supplier():
-            raise Exception("Refresh failed")
+            raise failure
 
         supplier = CachedResultSupplier(
             value_supplier=failing_supplier,
@@ -121,8 +123,12 @@ class TestCachedResultSupplier(unittest.TestCase):
             None,
         )
 
-        with self.assertRaises(CacheException):
-            supplier.get()
+        with self.assertLogs("cloud_idaas.core.cache.cached_result_supplier", level="WARNING") as logs:
+            with self.assertRaises(CacheException) as caught:
+                supplier.get()
+
+        self.assertIs(caught.exception.cause, failure)
+        self.assertEqual([record.getMessage() for record in logs.records], ["Failed to refresh cache"])
 
     def test_allow_stale_value_behavior(self):
         """Test ALLOW stale value behavior (returns old value on refresh failure)"""
@@ -181,9 +187,7 @@ class TestCachedResultSupplier(unittest.TestCase):
         result = supplier.get()
         self.assertEqual(result, value)
 
-        # Check that stale_time was jittered (should be greater than original)
-        if supplier._cached_value.stale_time:
-            self.assertGreater(supplier._cached_value.stale_time, stale_time)
+        self.assertLessEqual(supplier._cached_value.stale_time, stale_time)
 
 
 class TestCachedResultSupplierConcurrency(unittest.TestCase):
@@ -671,10 +675,10 @@ class TestCachedResultSupplierEdgeCases(unittest.TestCase):
 
         # Get value - should work fine since no prefetch time is set
         result = supplier.get()
-        self.assertEqual(result, "initial")
+        self.assertEqual(result, "value_1")
 
-    def test_legacy_prefetch_without_strategy_returns_cached_value(self):
-        """Legacy values stay readable when the caller leaves prefetch disabled."""
+    def test_legacy_cache_without_prefetch_strategy_refreshes_at_stale_time(self):
+        """Refresh a legacy value synchronously when it becomes stale."""
         current_time = [datetime(2024, 1, 1, 12, 0, 0)]
 
         def custom_clock():
@@ -698,7 +702,7 @@ class TestCachedResultSupplierEdgeCases(unittest.TestCase):
         # Move time past prefetch time
         current_time[0] = datetime(2024, 1, 1, 13, 0, 0)
 
-        self.assertEqual(supplier.get(), "initial")
+        self.assertEqual(supplier.get(), "value")
 
     def test_jitter_time_with_zero_range(self):
         """Test jitter_time when JITTER_RANGE is zero"""
@@ -726,7 +730,6 @@ class TestCachedResultSupplierEdgeCases(unittest.TestCase):
             self.assertEqual(result, value)
 
             # When JITTER_RANGE is zero, jitter_time returns the original time directly
-            # (without adding JITTER_START or any jitter)
             if supplier._cached_value.stale_time:
                 self.assertEqual(supplier._cached_value.stale_time, stale_time)
         finally:
@@ -846,7 +849,7 @@ class TestCachedResultSupplierEdgeCases(unittest.TestCase):
         # No initial cache
         self.assertIsNone(supplier._cached_value)
 
-        with self.assertRaises(ConcurrentOperationException):
+        with self.assertRaises(CacheException):
             supplier.get()
 
     def test_prefetch_triggered_at_right_time(self):
@@ -878,7 +881,7 @@ class TestCachedResultSupplierEdgeCases(unittest.TestCase):
         )
 
         # Before prefetch time - should not trigger
-        current_time[0] = datetime(2024, 1, 1, 12, 29, 0)
+        current_time[0] = supplier._cached_value.prefetch_time - timedelta(seconds=1)
         supplier.get()
         self.assertFalse(prefetch_called[0])
 
@@ -901,12 +904,9 @@ class TestCachedResultSupplierEdgeCases(unittest.TestCase):
         result = supplier.get()
         self.assertEqual(result, value)
 
-        # Both times should be jittered (greater than original)
-        if supplier._cached_value.stale_time:
-            self.assertGreater(supplier._cached_value.stale_time, stale_time)
-
-        if supplier._cached_value.prefetch_time:
-            self.assertGreater(supplier._cached_value.prefetch_time, prefetch_time)
+        self.assertLessEqual(supplier._cached_value.stale_time, stale_time)
+        self.assertLessEqual(supplier._cached_value.prefetch_time, prefetch_time)
+        self.assertLess(supplier._cached_value.prefetch_time, supplier._cached_value.stale_time)
 
     def test_generic_type_support(self):
         """Test that CachedResultSupplier works with different types"""
@@ -941,127 +941,34 @@ class TestCachedResultSupplierEdgeCases(unittest.TestCase):
 
 
 class TestCachedResultSupplierJitterBehavior(unittest.TestCase):
-    """Test cases for jitter behavior in CachedResultSupplier"""
+    def test_jitter_advances_both_thresholds_without_moving_expiry(self):
+        from unittest.mock import patch
 
-    def test_jitter_start_is_added(self):
-        """Test that JITTER_START is always added when JITTER_RANGE > 0"""
-        import cloud_idaas.core.cache.cached_result_supplier as cache_module
+        fixed = datetime(2024, 1, 1, tzinfo=timezone.utc)
+        supplier = CachedResultSupplier(lambda: None, clock=lambda: fixed)
+        result = RefreshResult(
+            "value", fixed + timedelta(seconds=120), fixed + timedelta(seconds=100), fixed + timedelta(seconds=150)
+        )
+        with patch("cloud_idaas.core.cache.cached_result_supplier.random.random", side_effect=[0.8, 0.5]):
+            supplier._handle_fetched_success(result)
+        self.assertEqual(supplier._cached_value.prefetch_time, fixed + timedelta(seconds=95))
+        self.assertEqual(supplier._cached_value.stale_time, fixed + timedelta(seconds=112))
+        self.assertEqual(supplier._cached_value.expires_at, result.expires_at)
 
-        original_start = cache_module.JITTER_START
-        original_range = cache_module.JITTER_RANGE
+    def test_jitter_does_not_move_a_past_boundary(self):
+        fixed = datetime(2024, 1, 1, tzinfo=timezone.utc)
+        supplier = CachedResultSupplier(lambda: None, clock=lambda: fixed)
+        past = fixed - timedelta(seconds=1)
+        self.assertEqual(supplier._jitter_time(past), past)
 
-        try:
-            # Set a specific JITTER_START for testing
-            cache_module.JITTER_START = timedelta(seconds=10)
-            cache_module.JITTER_RANGE = timedelta(seconds=5)
+    def test_jitter_is_bounded_for_short_lived_credentials(self):
+        from unittest.mock import patch
 
-            value = "test_value"
-            fixed_time = datetime(2024, 1, 1, 12, 0, 0)
-            stale_time = fixed_time + timedelta(hours=1)
-
-            def custom_clock():
-                return fixed_time
-
-            supplier = CachedResultSupplier(
-                value_supplier=lambda: RefreshResult(value, stale_time, None),
-                prefetch_strategy=OneCallerBlocksPrefetchStrategy(),
-                clock=custom_clock,
-            )
-
-            result = supplier.get()
-            self.assertEqual(result, value)
-
-            # JITTER_START (10s) + random amount from JITTER_RANGE (0-5s) should be added
-            # So stale_time should be at least original + 10 seconds
-            if supplier._cached_value.stale_time:
-                min_expected = stale_time + cache_module.JITTER_START
-                self.assertGreaterEqual(supplier._cached_value.stale_time, min_expected)
-        finally:
-            cache_module.JITTER_START = original_start
-            cache_module.JITTER_RANGE = original_range
-
-    def test_jitter_randomness(self):
-        """Test that jitter adds random variation"""
-        import cloud_idaas.core.cache.cached_result_supplier as cache_module
-
-        original_range = cache_module.JITTER_RANGE
-        original_start = cache_module.JITTER_START
-
-        try:
-            # Set a larger range for better randomness detection
-            cache_module.JITTER_RANGE = timedelta(seconds=30)
-            cache_module.JITTER_START = timedelta(seconds=0)
-
-            fixed_time = datetime(2024, 1, 1, 12, 0, 0)
-            stale_time = fixed_time + timedelta(hours=1)
-
-            def custom_clock():
-                return fixed_time
-
-            stale_times = []
-            for _ in range(10):
-                supplier = CachedResultSupplier(
-                    value_supplier=lambda: RefreshResult("value", stale_time, None),
-                    prefetch_strategy=OneCallerBlocksPrefetchStrategy(),
-                    clock=custom_clock,
-                )
-                supplier.get()
-                if supplier._cached_value.stale_time:
-                    stale_times.append(supplier._cached_value.stale_time)
-
-            # Should have collected multiple values
-            self.assertGreater(len(stale_times), 0)
-
-            # Check for variation (not all values should be the same)
-            # With random jitter, we expect some variation
-            set(stale_times)
-            # Allow for possibility of same random values, but likely to have variation
-            # This is a probabilistic test
-        finally:
-            cache_module.JITTER_RANGE = original_range
-            cache_module.JITTER_START = original_start
-
-    def test_jitter_with_negative_jitter_amount(self):
-        """Test that abs() is used on jitter amount"""
-        import random as random_module
-
-        import cloud_idaas.core.cache.cached_result_supplier as cache_module
-
-        original_range = cache_module.JITTER_RANGE
-        original_start = cache_module.JITTER_START
-
-        try:
-            cache_module.JITTER_RANGE = timedelta(seconds=10)
-            cache_module.JITTER_START = timedelta(seconds=5)
-
-            # Mock random.random to return a positive value
-            original_random = random_module.random
-            random_module.random = lambda: 0.5
-
-            fixed_time = datetime(2024, 1, 1, 12, 0, 0)
-            stale_time = fixed_time + timedelta(hours=1)
-
-            def custom_clock():
-                return fixed_time
-
-            supplier = CachedResultSupplier(
-                value_supplier=lambda: RefreshResult("value", stale_time, None),
-                prefetch_strategy=OneCallerBlocksPrefetchStrategy(),
-                clock=custom_clock,
-            )
-
-            supplier.get()
-
-            # With random.random() = 0.5 and abs(), jitter_amount = 0.5 * 10 = 5 seconds
-            # JITTER_START = 5 seconds
-            # Total added = 10 seconds
-            if supplier._cached_value.stale_time:
-                expected_min = stale_time + timedelta(seconds=10)
-                self.assertGreaterEqual(supplier._cached_value.stale_time, expected_min)
-        finally:
-            cache_module.JITTER_RANGE = original_range
-            cache_module.JITTER_START = original_start
-            random_module.random = original_random
+        fixed = datetime(2024, 1, 1, tzinfo=timezone.utc)
+        supplier = CachedResultSupplier(lambda: None, clock=lambda: fixed)
+        target = fixed + timedelta(milliseconds=100)
+        with patch("cloud_idaas.core.cache.cached_result_supplier.random.random", return_value=1):
+            self.assertEqual(supplier._jitter_time(target), fixed + timedelta(milliseconds=90))
 
 
 class TestCachedResultSupplierPrefetchScenarios(unittest.TestCase):
@@ -1103,8 +1010,8 @@ class TestCachedResultSupplierPrefetchScenarios(unittest.TestCase):
         # Prefetch should not be triggered yet (time is 12:00, prefetch is 12:30)
         self.assertFalse(prefetch_triggered[0])
 
-        # Move time just before prefetch time (29 minutes)
-        current_time[0] = datetime(2024, 1, 1, 12, 29, 0)
+        # Use the actual jittered prefetch boundary instead of assuming a fixed offset.
+        current_time[0] = supplier._cached_value.prefetch_time - timedelta(seconds=1)
 
         # Call again - should NOT trigger prefetch yet
         supplier.get()
@@ -1145,9 +1052,7 @@ class TestCachedResultSupplierPrefetchScenarios(unittest.TestCase):
         supplier.get()
         self.assertFalse(prefetch_triggered[0])
 
-        # Move time past prefetch time (accounting for JITTER_START + JITTER_RANGE)
-        # JITTER_START = 5 minutes, JITTER_RANGE = 5 minutes
-        # So prefetch_time could be up to 10 minutes later
+        # Move into the prefetch window.
         current_time[0] = datetime(2024, 1, 1, 12, 50, 0)
 
         # Call again - should trigger prefetch
@@ -1306,7 +1211,7 @@ class TestCachedResultSupplierExceptionHandling(unittest.TestCase):
         )
 
         # With null cache, should raise ConcurrentOperationException
-        with self.assertRaises(ConcurrentOperationException):
+        with self.assertRaises(CacheException):
             supplier.get()
 
 
@@ -1422,17 +1327,15 @@ class TestCachedResultSupplierIntegrationScenarios(unittest.TestCase):
         self.assertEqual(call_count[0], 1)  # No new call
 
         # Phase 3: Past prefetch time (but still fresh)
-        # JITTER could add up to 10 minutes (5 start + 5 range)
         current_time[0] = datetime(2024, 1, 1, 12, 50, 0)
         result3 = supplier.get()
-        self.assertEqual(result3, "value_1")  # Still same value (prefetch is async)
-        # Prefetch should have been triggered, but value might not be updated yet
+        self.assertEqual(result3, "value_2")  # Explicit blocking strategy completes prefetch before return
 
         # Phase 4: Now stale, should force refresh
         current_time[0] = datetime(2024, 1, 1, 13, 30, 0)
         result4 = supplier.get()
-        self.assertEqual(result4, "value_2")  # New value
-        self.assertEqual(call_count[0], 2)  # Prefetch or refresh called
+        self.assertEqual(result4, "value_3")  # Second prefetch completed; waiting boundary was never extended.
+        self.assertEqual(call_count[0], 3)
 
     def test_rapid_get_calls_with_valid_cache(self):
         """Test rapid get calls with valid cache (no refreshes)"""
@@ -1477,7 +1380,7 @@ class TestCachedResultSupplierIntegrationScenarios(unittest.TestCase):
         result1 = supplier.get()
         self.assertEqual(result1, "value_1")
 
-        # Move past stale time (need to account for jitter: 5 min start + up to 5 min range)
+        # Move past the waiting threshold.
         current_time[0] = datetime(2024, 1, 1, 12, 20, 0)
         result2 = supplier.get()
         self.assertEqual(result2, "value_2")
@@ -1556,7 +1459,7 @@ class TestCachedResultSupplierIntegrationScenarios(unittest.TestCase):
         result2 = supplier.get()
         self.assertIn(result2, ["value_1", "value_2"])
 
-        # Larger delay - definitely stale (jitter adds at most ~10 minutes)
+        # Larger delay - definitely stale.
         current_time[0] = datetime(2024, 1, 1, 13, 0, 0)  # 1 hour later
         result3 = supplier.get()
         # After moving time forward significantly, should get a new value

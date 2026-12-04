@@ -359,7 +359,7 @@ class TestIDaaSMachineCredentialProviderBuilder:
         assert provider.scope == "test_scope"
         assert provider.token_endpoint == "https://test.com/token"
         assert provider.authn_method == TokenAuthnMethod.CLIENT_SECRET_POST
-        assert not provider.is_async_credential_update_enabled()
+        assert provider.is_async_credential_update_enabled()
 
     def test_builder_with_all_parameters(self):
         """Test builder with all parameters."""

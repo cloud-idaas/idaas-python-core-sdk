@@ -10,10 +10,18 @@ class HttpConfiguration:
     HTTP configuration class.
     """
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._connect_timeout: int = 5000
         self._read_timeout: int = 10000
         self._unsafe_ignore_ssl_cert: bool = False
+        self.user_agent: Optional[str] = None
+        self.user_agent_extra: Optional[str] = None
+        self.user_agent_hostname_enabled = True
+        self.user_agent_hostname: Optional[str] = None
+        self.user_agent_application_name: Optional[str] = None
+        self.user_agent_application_version: Optional[str] = None
+        self.user_agent_deployment_environment: Optional[str] = None
+        self.user_agent_components: tuple[tuple[str, str], ...] = ()
 
     @property
     def connect_timeout(self) -> int:
@@ -68,6 +76,7 @@ class HttpConfiguration:
             self._connect_timeout == other._connect_timeout
             and self._read_timeout == other._read_timeout
             and self._unsafe_ignore_ssl_cert == other._unsafe_ignore_ssl_cert
+            and self._ua_fields() == other._ua_fields()
         )
 
     def __hash__(self) -> int:
@@ -77,10 +86,24 @@ class HttpConfiguration:
         Returns:
             Hash value.
         """
-        return hash((self._connect_timeout, self._read_timeout, self._unsafe_ignore_ssl_cert))
+        return hash((self._connect_timeout, self._read_timeout, self._unsafe_ignore_ssl_cert, self._ua_fields()))
+
+    def _ua_fields(self):
+        return tuple(getattr(self, field) for field in self._USER_AGENT_FIELDS)
+
+    _USER_AGENT_FIELDS = (
+        "user_agent",
+        "user_agent_extra",
+        "user_agent_hostname_enabled",
+        "user_agent_hostname",
+        "user_agent_application_name",
+        "user_agent_application_version",
+        "user_agent_deployment_environment",
+        "user_agent_components",
+    )
 
     @staticmethod
-    def copy(source: "HttpConfiguration") -> Optional["HttpConfiguration"]:
+    def copy(source: Optional["HttpConfiguration"]) -> Optional["HttpConfiguration"]:
         """
         Create a copy of the HTTP configuration.
 
@@ -96,6 +119,9 @@ class HttpConfiguration:
         http_configuration._connect_timeout = source._connect_timeout
         http_configuration._read_timeout = source._read_timeout
         http_configuration._unsafe_ignore_ssl_cert = source._unsafe_ignore_ssl_cert
+        for field in source._USER_AGENT_FIELDS:
+            value = getattr(source, field)
+            setattr(http_configuration, field, tuple(value) if field == "user_agent_components" else value)
         return http_configuration
 
     @classmethod
@@ -127,4 +153,7 @@ class HttpConfiguration:
                 http_config.read_timeout = normalized_data["read_timeout"]
             if "unsafe_ignore_ssl_cert" in normalized_data:
                 http_config.unsafe_ignore_ssl_cert = normalized_data["unsafe_ignore_ssl_cert"]
+            for field in cls._USER_AGENT_FIELDS:
+                if field in normalized_data:
+                    setattr(http_config, field, normalized_data[field])
         return http_config

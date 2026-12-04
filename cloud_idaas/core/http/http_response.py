@@ -10,7 +10,7 @@ class HttpResponse:
     HTTP response class.
     """
 
-    def __init__(self, status_code: int = None, body: str = None):
+    def __init__(self, status_code: Optional[int] = None, body: Optional[str] = None):
         self._status_code: Optional[int] = status_code
         self._headers: Optional[dict[str, str]] = None
         self._body: Optional[str] = body
@@ -46,16 +46,11 @@ class HttpResponse:
         Returns:
             True if successful, False otherwise.
         """
-        return 200 <= self._status_code < 300
+        return self._status_code is not None and 200 <= self._status_code < 300
 
     def __repr__(self) -> str:
-        """
-        Return a string representation of the HTTP response.
-
-        Returns:
-            String representation of the response.
-        """
-        return f"HttpResponse(status_code={self._status_code}, headers={self._headers}, body={self._body!r})"
+        """Return the HTTP status with headers and body redacted."""
+        return f"HttpResponse(status_code={self._status_code}, headers=<redacted>, body=<redacted>)"
 
     def __eq__(self, other) -> bool:
         """

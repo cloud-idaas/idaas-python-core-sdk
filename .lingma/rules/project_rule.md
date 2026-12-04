@@ -5,7 +5,7 @@
 ## 技术栈规范
 ### 框架与工具
 1. 核心依赖：urllib3、PyJWT、cryptography
-2. 依赖管理：使用Poetry或Pipenv进行环境管理
+2. 依赖管理：使用 pyproject.toml 与 uv.lock，支持 pip 安装发布制品
 3. 测试框架：pytest + unittest
 
 ---
@@ -14,17 +14,11 @@
 ### 项目目录结构
 ```
 project_name/
-├── cloud-idaas/             # 项目源码 
-│   └──core/
-│       ├── example_app/
-│       ├── models.py
-│       ├── serializers.py
-│       ├── views.py
-│       └── util/
+├── cloud_idaas/core/ # SDK 源码，按配置、HTTP、缓存、Provider 与凭据来源分层
 ├── samples/         # 使用样例
 ├── tests/           # 全局测试
-├── requirements.txt # 依赖管理文件
-└── pyporject.toml   # 项目构建配置
+├── uv.lock          # 开发依赖锁
+└── pyproject.toml   # 依赖与构建配置
 ```
 
 ### 代码风格
@@ -39,12 +33,8 @@ project_name/
 ---
 
 ### 错误处理
-1. 统一使用HTTP状态码：
-   - 400：客户端错误（参数校验失败）
-   - 401：未认证
-   - 403：权限不足
-   - 404：资源不存在
-   - 500：服务器内部错误
+1. 参数与配置错误在读取凭据来源或请求之前拒绝。
+2. HTTP 错误保留状态分类和请求标识，缓存错误保留 cause；不得通过日志或异常暴露凭据。
 ---
 
 ## 测试规范
@@ -56,26 +46,15 @@ project_name/
 ---
 
 ## 安全规范
-1. **输入校验**：
-   - 所有用户输入必须通过Pydantic模型校验
-   - 敏感字段（如密码）使用`SecretStr`类型
-2. **XSS防护**：
-   - Django项目启用`escape`模板过滤器
-   - 使用CSP头限制资源加载
-3. **SQL注入防护**：
-   - 禁止使用`raw`查询（除非经过严格审核）
-   - 复杂查询必须通过参数化语句
+1. 使用 SDK 的配置校验器和令牌响应校验；不因服务端框架模板引入额外依赖。
+2. 凭据只传给选定来源和可信端点；认证端点使用 HTTPS，默认验证 TLS 且不自动跟随重定向。
+3. 敏感对象的调试表示必须脱敏；测试只使用虚假凭据，不提交本机配置或真实令牌。
 
 ---
 
-## 部署规范
-### 环境管理
-1. 使用Ansible或Terraform进行基础设施管理
-2. 环境变量管理：通过`python-dotenv`加载
-3. 日志规范：
-   - 使用标准logging模块
-   - 格式：`%(asctime)s [%(levelname)s] %(name)s: %(message)s`
-   - 级别：生产环境设为WARNING，开发环境设为DEBUG
+## 运行与发布规范
+1. 读取明确配置的文件或环境变量，不替调用方加载 dotenv 或配置根日志处理器。
+2. SDK 发布按 docs/RELEASING.md 检查制品与 GitHub CI；基础设施部署不属于本库。
 
 ---
 
@@ -90,8 +69,8 @@ project_name/
 ---
 
 ## 文档规范
-1. 使用Sphinx或mkdocs生成文档
-2. 所有公共API必须包含Swagger/OpenAPI文档
+1. README、迁移说明与公共 API 类型和 docstring 描述调用契约，保持精要并与代码一致。
+2. 不为客户端 SDK 引入服务端 Swagger、Web 框架或与运行无关的实现细节。
 3. 重大变更需更新CHANGELOG.md
 
 ---

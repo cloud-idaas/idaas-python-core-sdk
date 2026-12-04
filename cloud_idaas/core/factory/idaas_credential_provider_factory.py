@@ -3,21 +3,55 @@ IDaaS Python SDK - IDaaS Credential Provider Factory
 """
 
 import logging
-import os
-from typing import Optional
+import threading
+from collections.abc import Iterator
+from concurrent.futures import Future
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
+from functools import partial, wraps
+from typing import Callable, Optional, TypeVar, Union, cast
 
 from cloud_idaas.core.config import HttpConfiguration, IDaaSClientConfig
 from cloud_idaas.core.constants import (
     AuthenticationIdentityEnum,
-    ClientDeployEnvironmentEnum,
     ErrorCode,
 )
 from cloud_idaas.core.exceptions import ConfigException
+from cloud_idaas.core.http._deadline_request import cancel_requests_on
+from cloud_idaas.core.http.default_http_client import HttpClientFactory
+from cloud_idaas.core.implementation.authentication.oidc.human_federated_oidc_token_provider import (
+    HumanFederatedOidcTokenProvider,
+)
 from cloud_idaas.core.provider import IDaaSCredentialProvider, IDaaSTokenExchangeCredentialProvider, OidcTokenProvider
 from cloud_idaas.core.util import JSONUtil, NormalizeUtil, ScopeUtil, TokenAuthnMethod, ValidatorUtil
 from cloud_idaas.core.util.config_reader import ConfigReader
 
 logger = logging.getLogger(__name__)
+_Method = TypeVar("_Method", bound=Callable[..., object])
+_Provider = TypeVar("_Provider", IDaaSCredentialProvider, IDaaSTokenExchangeCredentialProvider)
+_ProviderResult = Union[IDaaSCredentialProvider, IDaaSTokenExchangeCredentialProvider]
+
+
+def _synchronized(method: _Method) -> _Method:
+    @wraps(method)
+    def call(cls, *args, **kwargs):
+        with cls._lock:
+            return method(cls, *args, **kwargs)
+
+    return cast(_Method, call)
+
+
+class _Initialization:
+    def __init__(self) -> None:
+        self.owner = threading.get_ident()
+        self.done: Future[None] = Future()
+        self.cancelled = threading.Event()
+        self.config: Optional[IDaaSClientConfig] = None
+        self.source: Optional[HumanFederatedOidcTokenProvider] = None
+
+    def uses_plugin(self) -> bool:
+        auth = self.config.authn_configuration if self.config is not None else None
+        return auth is not None and auth.authn_method == TokenAuthnMethod.PLUGIN
 
 
 class IDaaSCredentialProviderFactory:
@@ -26,74 +60,153 @@ class IDaaSCredentialProviderFactory:
     """
 
     _idaas_client_config: IDaaSClientConfig = IDaaSClientConfig()
+    _lock = threading.RLock()
+    _initialization: Optional[_Initialization] = None
+    _identity_context: ContextVar[Optional[_Initialization]] = ContextVar("idaas_factory_identity", default=None)
+    _plugin_calls: dict[_Initialization, int] = {}
     _initialized: bool = False
-    _human_federate_credential_oidc_token_provider: Optional[OidcTokenProvider] = None
+    _human_federate_credential_oidc_token_provider: Optional[HumanFederatedOidcTokenProvider] = None
     _credential_providers: dict[str, IDaaSCredentialProvider] = {}
     _token_exchange_providers: dict[str, IDaaSTokenExchangeCredentialProvider] = {}
+    _provider_creations: dict[tuple[bool, str], tuple[Future[_ProviderResult], int]] = {}
+    _generation: object = object()
 
     @classmethod
-    def init(cls, config_path: str = None) -> None:
-        """
-        Initialize the factory with configuration from config file.
+    def init(
+        cls, config_path: Optional[str] = None, *, user_code_handler: Optional[Callable[[str, str], None]] = None
+    ) -> None:
+        """Load a configuration file and warm the default scope."""
 
-        Args:
-            config_path: Optional. Custom config file path.
-                        If not provided, will use environment variable or default path.
-        """
-        if cls._initialized:
-            logger.info("IDaaS Credential Provider Factory has been initialized.")
+        def load() -> IDaaSClientConfig:
+            try:
+                return JSONUtil.parse_object(ConfigReader.get_config_as_string(config_path), IDaaSClientConfig)
+            except Exception as error:
+                raise ConfigException(
+                    ErrorCode.IDAAS_CREDENTIAL_PROVIDER_FACTORY_NOT_INIT, "Failed to load IDaaS configuration"
+                ) from error
+
+        cls._initialize(load, user_code_handler)
+
+    @classmethod
+    def init_with_config(
+        cls, authentication_config: IDaaSClientConfig, *, user_code_handler: Optional[Callable[[str, str], None]] = None
+    ) -> None:
+        """Publish the configuration and provider together after successful warmup."""
+        cls._initialize(lambda: authentication_config, user_code_handler)
+
+    @classmethod
+    def _initialize(
+        cls, load: Callable[[], IDaaSClientConfig], user_code_handler: Optional[Callable[[str, str], None]]
+    ) -> None:
+        with cls._lock:
+            if cls._initialized:
+                logger.info("Factory already initialized", extra={"event": "factory_already_initialized"})
+                return
+            attempt = cls._initialization
+            leader = attempt is None
+            if attempt is None:
+                if cls._plugin_calls:
+                    raise ConfigException(
+                        "PreviousPluginCallActive", "Retry initialization after the previous plugin call finishes"
+                    )
+                attempt = cls._initialization = _Initialization()
+            elif attempt.owner == threading.get_ident():
+                raise ConfigException("RecursiveInitialization", "Factory initialization re-entered itself")
+        if not leader:
+            attempt.done.result()
             return
-
+        binding = cls._identity_context.set(attempt)
         try:
-            config_content = ConfigReader.get_config_as_string(config_path)
-            config_data = JSONUtil.parse_object(config_content, IDaaSClientConfig)
-            cls._idaas_client_config.assign(config_data)
-            cls._validate_client_config(cls._idaas_client_config)
-            cls._validate_http_config(cls._idaas_client_config.http_configuration)
-            cls._normalize_config(cls._idaas_client_config)
-            cls._initialized = True
-        except Exception as e:
-            logger.error("IDaaS Credential Provider Factory init failed. cause: %s: %s", type(e).__name__, e)
-            raise ConfigException(
-                ErrorCode.IDAAS_CREDENTIAL_PROVIDER_FACTORY_NOT_INIT, "IDaaS Credential Provider Factory init failed."
-            ) from e
-
-        cls._init_credential_provider()
+            cls._warmup(attempt, load(), user_code_handler)
+        except BaseException as error:
+            with cls._lock:
+                if cls._initialization is attempt:
+                    cls._initialization = None
+                    if not attempt.done.done():
+                        attempt.done.set_exception(error)
+            raise
+        finally:
+            cls._identity_context.reset(binding)
 
     @classmethod
-    def init_with_config(cls, authentication_config: IDaaSClientConfig) -> None:
-        """
-        Initialize the factory with provided configuration.
-
-        Args:
-            authentication_config: The authentication configuration.
-        """
-        if cls._initialized:
-            logger.info("IDaaS Credential Provider Factory has been initialized.")
-            return
-
-        cls._idaas_client_config.assign(authentication_config)
-        cls._validate_client_config(cls._idaas_client_config)
-        cls._normalize_config(cls._idaas_client_config)
-        cls._initialized = True
+    def _warmup(
+        cls,
+        attempt: _Initialization,
+        config: IDaaSClientConfig,
+        user_code_handler: Optional[Callable[[str, str], None]],
+    ) -> None:
+        if not isinstance(config, IDaaSClientConfig):
+            raise ConfigException("InvalidConfiguration", "Expected IDaaSClientConfig")
+        candidate = IDaaSClientConfig()
+        candidate.assign(config)
+        cls._validate_client_config(candidate)
+        cls._validate_http_config(candidate.http_configuration)
+        cls._normalize_config(candidate)
+        scope = ScopeUtil.canonical_scope(candidate.scope or "")
+        candidate.scope = scope
+        context = HttpClientFactory._configuration_context(candidate.http_configuration)
+        provider = None
+        source = None
+        try:
+            with HttpClientFactory._use_context(context):
+                source = cls._init_human_source(candidate, user_code_handler)
+                with cls._lock:
+                    cls._check_attempt(attempt)
+                    attempt.config = candidate
+                    attempt.source = source
+                with cancel_requests_on(attempt.cancelled) if source is not None else nullcontext():
+                    provider = cls._create_credential_provider(scope, candidate, source)
+            with cls._lock:
+                cls._check_attempt(attempt)
+                previous = cls._idaas_client_config
+                try:
+                    with HttpClientFactory._publish_context(
+                        candidate.http_configuration, context[0], attempt.done.done
+                    ):
+                        cls._idaas_client_config = candidate
+                        cls._credential_providers[scope] = provider
+                        cls._human_federate_credential_oidc_token_provider = source
+                        cls._initialized = True
+                        cls._generation = attempt
+                        attempt.done.set_result(None)
+                except BaseException:
+                    if not attempt.done.done():
+                        cls._idaas_client_config = previous
+                        cls._credential_providers.pop(scope, None)
+                        cls._human_federate_credential_oidc_token_provider = None
+                        cls._initialized = False
+                        cls._generation = object()
+                    raise
+                finally:
+                    if attempt.done.done():
+                        cls._initialization = None
+        except BaseException:
+            if not attempt.done.done() or attempt.done.exception() is not None:
+                cls._close_provider(provider)
+                cls._close_provider(source)
+            raise
+        logger.info("IDaaS Credential Provider Factory initialized", extra={"event": "factory_initialized"})
 
     @classmethod
-    def _init_credential_provider(cls) -> None:
-        """Initialize credential provider based on configuration."""
-        if not cls._initialized:
-            return
+    def _check_attempt(cls, attempt: _Initialization) -> None:
+        if cls._initialization is not attempt:
+            raise ConfigException("CredentialProviderClosed", "Factory was reset during initialization")
 
-        # If the identity type is human, trigger login in the Init method
-        authentication_configuration = cls._idaas_client_config.authn_configuration
-        if authentication_configuration.identity_type == AuthenticationIdentityEnum.HUMAN:
-            # Note: HumanFederatedOidcTokenProvider will be implemented later
-            logger.info("Human identity type detected. OIDC token provider initialization will be implemented.")
-
-        scope = cls._idaas_client_config.scope
-        if scope not in cls._credential_providers:
-            cls._credential_providers[scope] = cls._create_credential_provider(scope)
-            if cls._idaas_client_config.authn_configuration.authn_method != TokenAuthnMethod.PLUGIN:
-                cls._token_exchange_providers[scope] = cls._create_token_exchange_credential_provider(scope)
+    @classmethod
+    def _init_human_source(
+        cls, config: IDaaSClientConfig, user_code_handler: Optional[Callable[[str, str], None]]
+    ) -> Optional[HumanFederatedOidcTokenProvider]:
+        auth = config.authn_configuration
+        if auth is None or auth.identity_type != AuthenticationIdentityEnum.HUMAN:
+            return None
+        return HumanFederatedOidcTokenProvider(
+            auth.human_authenticate_client_id,
+            config.token_endpoint or "",
+            config.device_authorization_endpoint or "",
+            idaas_instance_id=config.idaas_instance_id or "",
+            failure_mode=config.failure_mode,
+            user_code_handler=user_code_handler,
+        )
 
     @classmethod
     def _validate_client_config(cls, client_config: IDaaSClientConfig) -> None:
@@ -104,505 +217,253 @@ class IDaaSCredentialProviderFactory:
             client_config: The client configuration to validate.
         """
         ValidatorUtil.validate_base_config(client_config)
-        if client_config.authn_configuration.identity_type == AuthenticationIdentityEnum.HUMAN:
-            ValidatorUtil.validate_human_config(client_config)
         ValidatorUtil.validate_client_config(client_config)
+        auth = client_config.authn_configuration
+        if auth is not None and auth.identity_type == AuthenticationIdentityEnum.HUMAN:
+            ValidatorUtil.validate_human_config(client_config)
 
     @classmethod
-    def _validate_http_config(cls, http_configuration: HttpConfiguration) -> None:
-        """
-        Validate HTTP configuration.
-
-        Args:
-            http_configuration: The HTTP configuration to validate.
-        """
+    def _validate_http_config(cls, http_configuration: Optional[HttpConfiguration]) -> None:
+        """Validate HTTP configuration before constructing a transport."""
         ValidatorUtil.validate_http_config(http_configuration)
 
     @classmethod
     def _normalize_config(cls, client_config: IDaaSClientConfig) -> None:
-        """
-        Normalize configuration values.
-
-        Args:
-            client_config: The client configuration to normalize.
-        """
+        """Derive optional endpoints on the candidate configuration."""
         NormalizeUtil.normalize_endpoints(client_config)
 
     @classmethod
     def get_idaas_credential_provider(cls) -> IDaaSCredentialProvider:
-        """
-        Get the default IDaaS credential provider.
-
-        Returns:
-            The IDaaS credential provider.
-
-        Raises:
-            ConfigException: If factory has not been initialized.
-        """
-        return cls.get_idaas_credential_provider_by_scope(cls._idaas_client_config.scope)
+        """Return the warmed provider for the configured scope."""
+        return cls._get_or_create(None, cls._credential_providers, cls._create_credential_provider, default_scope=True)
 
     @classmethod
     def get_idaas_credential_provider_by_scope(cls, scope: str) -> IDaaSCredentialProvider:
-        """
-        Get the IDaaS credential provider for a specific scope.
-
-        Args:
-            scope: The OAuth scope.
-
-        Returns:
-            The IDaaS credential provider.
-
-        Raises:
-            ConfigException: If factory has not been initialized.
-        """
-        if not cls._initialized:
-            raise ConfigException(
-                ErrorCode.IDAAS_CREDENTIAL_PROVIDER_FACTORY_NOT_INIT,
-                "IDaaS Credential Provider Factory has not been initialized.",
-            )
-
-        ScopeUtil.validate_scope(scope)
-
-        if scope not in cls._credential_providers:
-            cls._credential_providers[scope] = cls._create_credential_provider(scope)
-
-        return cls._credential_providers[scope]
+        """Return the shared provider for an explicit scope."""
+        return cls._get_or_create(scope, cls._credential_providers, cls._create_credential_provider)
 
     @classmethod
     def get_idaas_token_exchange_credential_provider(cls) -> IDaaSTokenExchangeCredentialProvider:
-        """
-        Get the default Token Exchange credential provider.
-
-        Returns:
-            The Token Exchange credential provider.
-
-        Raises:
-            ConfigException: If factory has not been initialized.
-        """
-        return cls.get_idaas_token_exchange_credential_provider_by_scope(cls._idaas_client_config.scope)
+        """Return the exchange provider for the configured scope."""
+        return cls._get_or_create(
+            None, cls._token_exchange_providers, cls._create_token_exchange_credential_provider, default_scope=True
+        )
 
     @classmethod
     def get_idaas_token_exchange_credential_provider_by_scope(cls, scope: str) -> IDaaSTokenExchangeCredentialProvider:
-        """
-        Get the Token Exchange credential provider for a specific scope.
-
-        Args:
-            scope: The OAuth scope.
-
-        Returns:
-            The Token Exchange credential provider.
-
-        Raises:
-            ConfigException: If factory has not been initialized.
-        """
-        if not cls._initialized:
-            raise ConfigException(
-                ErrorCode.IDAAS_CREDENTIAL_PROVIDER_FACTORY_NOT_INIT,
-                "IDaaS Credential Provider Factory has not been initialized.",
-            )
-
-        ScopeUtil.validate_scope(scope)
-
-        if scope not in cls._token_exchange_providers:
-            cls._token_exchange_providers[scope] = cls._create_token_exchange_credential_provider(scope)
-
-        return cls._token_exchange_providers[scope]
+        """Return the shared exchange provider for an explicit scope."""
+        return cls._get_or_create(scope, cls._token_exchange_providers, cls._create_token_exchange_credential_provider)
 
     @classmethod
-    def _create_credential_provider(cls, scope: str) -> IDaaSCredentialProvider:
-        """
-        Create a credential provider for the given scope.
+    def _get_or_create(
+        cls,
+        scope: Optional[str],
+        providers: dict[str, _Provider],
+        create: Callable[[str, IDaaSClientConfig, Optional[OidcTokenProvider]], _Provider],
+        *,
+        default_scope: bool = False,
+    ) -> _Provider:
+        with cls._lock:
+            cls._check_identity_reader()
+            if not cls._initialized:
+                raise ConfigException(
+                    ErrorCode.IDAAS_CREDENTIAL_PROVIDER_FACTORY_NOT_INIT,
+                    "IDaaS Credential Provider Factory has not been initialized.",
+                )
+            scope = ScopeUtil.canonical_scope((cls._idaas_client_config.scope if default_scope else scope) or "")
+            if scope in providers:
+                return providers[scope]
+            key = (providers is cls._token_exchange_providers, scope)
+            pending = cls._provider_creations.get(key)
+            if pending is not None and pending[1] == threading.get_ident():
+                raise ConfigException("RecursiveCredentialCreation", "Credential source re-entered its own scope")
+            leader = pending is None
+            if pending is None:
+                config = IDaaSClientConfig()
+                config.assign(cls._idaas_client_config)
+                context = HttpClientFactory._capture_context()
+                source = cls._human_federate_credential_oidc_token_provider
+                generation = cls._generation
+                future: Future[_ProviderResult] = Future()
+                cls._provider_creations[key] = (future, threading.get_ident())
+            else:
+                future = pending[0]
+        if not leader:
+            return cast(_Provider, future.result())
+        binding = cls._identity_context.set(generation if isinstance(generation, _Initialization) else None)
+        try:
+            with HttpClientFactory._use_context(context):
+                provider = create(scope, config, source)
+            with cls._lock:
+                if generation is cls._generation:
+                    providers[scope] = provider
+                    future.set_result(provider)
+                    return provider
+            cls._close_provider(provider)
+            raise ConfigException("CredentialProviderClosed", "Factory was reset during credential creation")
+        except BaseException as error:
+            with cls._lock:
+                if not future.done():
+                    future.set_exception(error)
+            raise
+        finally:
+            cls._identity_context.reset(binding)
+            with cls._lock:
+                if cls._provider_creations.get(key, (None,))[0] is future:
+                    del cls._provider_creations[key]
 
-        Args:
-            scope: The OAuth scope.
-
-        Returns:
-            The created credential provider.
-
-        Raises:
-            ConfigException: If authentication method is not supported.
-        """
-        from cloud_idaas.core.implementation.authentication.jwt.static_client_secret_assertion_provider import (
-            StaticClientSecretAssertionProvider,
-        )
-        from cloud_idaas.core.implementation.authentication.jwt.static_private_key_assertion_provider import (
-            StaticPrivateKeyAssertionProvider,
-        )
-        from cloud_idaas.core.implementation.authentication.oidc.file_oidc_token_provider import FileOidcTokenProvider
-        from cloud_idaas.core.implementation.authentication.pkcs7.alibaba_cloud_ecs_attested_document_provider import (
-            AlibabaCloudEcsAttestedDocumentProvider,
-        )
-        from cloud_idaas.core.implementation.authentication.pkcs7.aws_ec2_pkcs7_attested_document_provider import (
-            AwsEc2Pkcs7AttestedDocumentProvider,
-        )
-        from cloud_idaas.core.implementation.authentication.pkcs7.static_pkcs7_attested_document_provider import (
-            StaticPkcs7AttestedDocumentProvider,
-        )
+    @classmethod
+    def _create_credential_provider(
+        cls, scope: str, config: Optional[IDaaSClientConfig] = None, source: Optional[OidcTokenProvider] = None
+    ) -> IDaaSCredentialProvider:
+        from cloud_idaas.core.cache.stale_value_behavior import StaleValueBehavior
+        from cloud_idaas.core.factory._authentication_builder import configure_builder
         from cloud_idaas.core.implementation.idaas_machine_credential_provider import (
             IDaaSMachineCredentialProviderBuilder,
         )
 
-        config = cls._idaas_client_config
-        authn_config = config.authn_configuration
-        authn_method = authn_config.authn_method
-
-        # Create builder with common configuration
-        builder = IDaaSMachineCredentialProviderBuilder()
-        builder.client_id(config.client_id)
-        builder.scope(scope)
-        builder.token_endpoint(config.token_endpoint)
-        builder.authn_method(authn_method)
-        idaas_instance_id = config.idaas_instance_id
-
-        # Configure based on authentication method
-        if authn_method == TokenAuthnMethod.CLIENT_SECRET_BASIC or authn_method == TokenAuthnMethod.CLIENT_SECRET_POST:
-            # Client secret authentication
-            if authn_config.client_secret_env_var_name:
-
-                def get_client_secret():
-                    secret = os.environ.get(authn_config.client_secret_env_var_name)
-                    if not secret:
-                        raise ValueError(f"Environment variable {authn_config.client_secret_env_var_name} is not set")
-                    return secret
-
-                builder.client_secret_supplier(get_client_secret)
-
-        elif authn_method == TokenAuthnMethod.CLIENT_SECRET_JWT:
-            # Client secret JWT assertion
-            if authn_config.client_secret_env_var_name:
-
-                def get_client_secret():
-                    secret = os.environ.get(authn_config.client_secret_env_var_name)
-                    if not secret:
-                        raise ValueError(f"Environment variable {authn_config.client_secret_env_var_name} is not set")
-                    return secret
-
-                assertion_provider = StaticClientSecretAssertionProvider(get_client_secret)
-                assertion_provider.client_id = config.client_id
-                assertion_provider.token_endpoint = config.token_endpoint
-                assertion_provider.scope = scope
-                builder.client_assertion_provider(assertion_provider)
-
-        elif authn_method == TokenAuthnMethod.PRIVATE_KEY_JWT:
-            # Private key JWT assertion
-            if authn_config.private_key_env_var_name:
-                private_key = os.environ.get(authn_config.private_key_env_var_name)
-                if not private_key:
-                    raise ValueError(f"Environment variable {authn_config.private_key_env_var_name} is not set")
-                assertion_provider = StaticPrivateKeyAssertionProvider(private_key)
-                assertion_provider.client_id = config.client_id
-                assertion_provider.token_endpoint = config.token_endpoint
-                assertion_provider.scope = scope
-                builder.client_assertion_provider(assertion_provider)
-
-        elif authn_method == TokenAuthnMethod.PKCS7:
-            # PKCS7 attested document
-            builder.application_federated_credential_name(authn_config.application_federated_credential_name)
-
-            # Create attested document provider based on deployment environment
-            if authn_config.client_deploy_environment == ClientDeployEnvironmentEnum.ALIBABA_CLOUD_ECS:
-                attested_provider = (
-                    AlibabaCloudEcsAttestedDocumentProvider.builder().idaas_instance_id(idaas_instance_id).build()
-                )
-            elif authn_config.client_deploy_environment == ClientDeployEnvironmentEnum.AWS_EC2:
-                attested_provider = AwsEc2Pkcs7AttestedDocumentProvider()
-            else:
-                # Static PKCS7 attested document
-                attested_provider = StaticPkcs7AttestedDocumentProvider()
-            builder.attested_document_provider(attested_provider)
-
-        elif authn_method == TokenAuthnMethod.OIDC:
-            # OIDC token
-            builder.application_federated_credential_name(authn_config.application_federated_credential_name)
-
-            # Create OIDC token provider based on deployment environment
-            if authn_config.client_deploy_environment == ClientDeployEnvironmentEnum.KUBERNETES:
-                # Kubernetes environment - use service account token
-                oidc_token_file_path = authn_config.oidc_token_file_path
-                if not oidc_token_file_path and authn_config.oidc_token_file_path_env_var_name:
-                    oidc_token_file_path = os.environ.get(authn_config.oidc_token_file_path_env_var_name)
-                if not oidc_token_file_path:
-                    from cloud_idaas.core.constants import AuthenticationConstants
-
-                    oidc_token_file_path = AuthenticationConstants.KUBERNETES_SERVICE_ACCOUNT_TOKEN_PATH
-                oidc_provider = FileOidcTokenProvider(oidc_token_file_path)
-            else:
-                raise ConfigException(
-                    ErrorCode.UNSUPPORTED_CLIENT_DEPLOY_ENVIRONMENT,
-                    f"Unsupported client deploy environment: {authn_config.client_deploy_environment}",
-                )
-            builder.oidc_token_provider(oidc_provider)
-
-        elif authn_method == TokenAuthnMethod.PCA:
-            # Private Certificate Authority
-            builder.application_federated_credential_name(authn_config.application_federated_credential_name)
-            builder.client_x509_certificate(authn_config.client_x509_certificate)
-            builder.x509_cert_chains(authn_config.x509_cert_chains)
-
-            # Need client assertion provider for PCA
-            if authn_config.private_key_env_var_name:
-                private_key = os.environ.get(authn_config.private_key_env_var_name)
-                if not private_key:
-                    raise ValueError(f"Environment variable {authn_config.private_key_env_var_name} is not set")
-                assertion_provider = StaticPrivateKeyAssertionProvider(private_key)
-                assertion_provider.client_id = config.client_id
-                assertion_provider.token_endpoint = config.token_endpoint
-                assertion_provider.scope = scope
-                builder.client_assertion_provider(assertion_provider)
-
-        elif authn_method == TokenAuthnMethod.PLUGIN:
-            builder.plugin_name(authn_config.plugin_name)
-
-        else:
-            raise ConfigException(
-                ErrorCode.UNSUPPORTED_AUTHENTICATION_METHOD, f"Unsupported authentication method: {authn_method}"
-            )
-
-        credential_provider = builder.build()
-        credential_provider.get_credential()
-        return credential_provider
+        config = config or cls._idaas_client_config
+        builder = configure_builder(config, scope, IDaaSMachineCredentialProviderBuilder(), source)
+        builder.stale_value_behavior(StaleValueBehavior(config.stale_value_behavior))
+        provider = builder.build()
+        generation = cls._identity_context.get()
+        if generation is not None and generation.uses_plugin():
+            provider._plugin_context = partial(cls._plugin_call, generation)
+        try:
+            provider.get_credential()
+        except BaseException:
+            provider.close()
+            raise
+        return provider
 
     @classmethod
-    def _create_token_exchange_credential_provider(cls, scope: str) -> IDaaSTokenExchangeCredentialProvider:
-        """
-        Create a Token Exchange credential provider for the given scope.
-
-        Args:
-            scope: The OAuth scope.
-
-        Returns:
-            The created Token Exchange credential provider.
-
-        Raises:
-            ConfigException: If authentication method is not supported.
-        """
-        from cloud_idaas.core.implementation.authentication.jwt.static_client_secret_assertion_provider import (
-            StaticClientSecretAssertionProvider,
-        )
-        from cloud_idaas.core.implementation.authentication.jwt.static_private_key_assertion_provider import (
-            StaticPrivateKeyAssertionProvider,
-        )
-        from cloud_idaas.core.implementation.authentication.oidc.file_oidc_token_provider import FileOidcTokenProvider
-        from cloud_idaas.core.implementation.authentication.pkcs7.alibaba_cloud_ecs_attested_document_provider import (
-            AlibabaCloudEcsAttestedDocumentProvider,
-        )
-        from cloud_idaas.core.implementation.authentication.pkcs7.aws_ec2_pkcs7_attested_document_provider import (
-            AwsEc2Pkcs7AttestedDocumentProvider,
-        )
-        from cloud_idaas.core.implementation.authentication.pkcs7.static_pkcs7_attested_document_provider import (
-            StaticPkcs7AttestedDocumentProvider,
-        )
+    def _create_token_exchange_credential_provider(
+        cls, scope: str, config: Optional[IDaaSClientConfig] = None, source: Optional[OidcTokenProvider] = None
+    ) -> IDaaSTokenExchangeCredentialProvider:
+        from cloud_idaas.core.factory._authentication_builder import configure_builder
         from cloud_idaas.core.implementation.idaas_machine_token_exchange_credential_provider import (
             IDaaSMachineTokenExchangeCredentialProviderBuilder,
         )
 
-        config = cls._idaas_client_config
-        authn_config = config.authn_configuration
-        authn_method = authn_config.authn_method
-
-        # Create builder with common configuration
-        builder = IDaaSMachineTokenExchangeCredentialProviderBuilder()
-        builder.client_id(config.client_id)
-        builder.scope(scope)
-        builder.token_endpoint(config.token_endpoint)
-        builder.authn_method(authn_method)
-        idaas_instance_id = config.idaas_instance_id
-
-        # Configure based on authentication method
-        if authn_method == TokenAuthnMethod.CLIENT_SECRET_BASIC or authn_method == TokenAuthnMethod.CLIENT_SECRET_POST:
-            # Client secret authentication
-            if authn_config.client_secret_env_var_name:
-
-                def get_client_secret():
-                    secret = os.environ.get(authn_config.client_secret_env_var_name)
-                    if not secret:
-                        raise ValueError(f"Environment variable {authn_config.client_secret_env_var_name} is not set")
-                    return secret
-
-                builder.client_secret_supplier(get_client_secret)
-
-        elif authn_method == TokenAuthnMethod.CLIENT_SECRET_JWT:
-            # Client secret JWT assertion
-            if authn_config.client_secret_env_var_name:
-
-                def get_client_secret():
-                    secret = os.environ.get(authn_config.client_secret_env_var_name)
-                    if not secret:
-                        raise ValueError(f"Environment variable {authn_config.client_secret_env_var_name} is not set")
-                    return secret
-
-                assertion_provider = StaticClientSecretAssertionProvider(get_client_secret)
-                assertion_provider.client_id = config.client_id
-                assertion_provider.token_endpoint = config.token_endpoint
-                assertion_provider.scope = scope
-                builder.client_assertion_provider(assertion_provider)
-
-        elif authn_method == TokenAuthnMethod.PRIVATE_KEY_JWT:
-            # Private key JWT assertion
-            if authn_config.private_key_env_var_name:
-                private_key = os.environ.get(authn_config.private_key_env_var_name)
-                if not private_key:
-                    raise ValueError(f"Environment variable {authn_config.private_key_env_var_name} is not set")
-                assertion_provider = StaticPrivateKeyAssertionProvider(private_key)
-                assertion_provider.client_id = config.client_id
-                assertion_provider.token_endpoint = config.token_endpoint
-                assertion_provider.scope = scope
-                builder.client_assertion_provider(assertion_provider)
-
-        elif authn_method == TokenAuthnMethod.PKCS7:
-            # PKCS7 attested document
-            builder.application_federated_credential_name(authn_config.application_federated_credential_name)
-
-            # Create attested document provider based on deployment environment
-            if authn_config.client_deploy_environment == ClientDeployEnvironmentEnum.ALIBABA_CLOUD_ECS:
-                attested_provider = (
-                    AlibabaCloudEcsAttestedDocumentProvider.builder().idaas_instance_id(idaas_instance_id).build()
-                )
-            elif authn_config.client_deploy_environment == ClientDeployEnvironmentEnum.AWS_EC2:
-                attested_provider = AwsEc2Pkcs7AttestedDocumentProvider()
-            else:
-                # Static PKCS7 attested document
-                attested_provider = StaticPkcs7AttestedDocumentProvider()
-            builder.attested_document_provider(attested_provider)
-
-        elif authn_method == TokenAuthnMethod.OIDC:
-            # OIDC token
-            builder.application_federated_credential_name(authn_config.application_federated_credential_name)
-
-            # Create OIDC token provider based on deployment environment
-            if authn_config.client_deploy_environment == ClientDeployEnvironmentEnum.KUBERNETES:
-                # Kubernetes environment - use service account token
-                oidc_token_file_path = authn_config.oidc_token_file_path
-                if not oidc_token_file_path and authn_config.oidc_token_file_path_env_var_name:
-                    oidc_token_file_path = os.environ.get(authn_config.oidc_token_file_path_env_var_name)
-                if not oidc_token_file_path:
-                    from cloud_idaas.core.constants import AuthenticationConstants
-
-                    oidc_token_file_path = AuthenticationConstants.KUBERNETES_SERVICE_ACCOUNT_TOKEN_PATH
-                oidc_provider = FileOidcTokenProvider(oidc_token_file_path)
-            else:
-                raise ConfigException(
-                    ErrorCode.UNSUPPORTED_CLIENT_DEPLOY_ENVIRONMENT,
-                    f"Unsupported client deploy environment: {authn_config.client_deploy_environment}",
-                )
-            builder.oidc_token_provider(oidc_provider)
-
-        elif authn_method == TokenAuthnMethod.PCA:
-            # Private Certificate Authority
-            builder.application_federated_credential_name(authn_config.application_federated_credential_name)
-            builder.client_x509_certificate(authn_config.client_x509_certificate)
-            builder.x509_cert_chains(authn_config.x509_cert_chains)
-
-            # Need client assertion provider for PCA
-            if authn_config.private_key_env_var_name:
-                private_key = os.environ.get(authn_config.private_key_env_var_name)
-                if not private_key:
-                    raise ValueError(f"Environment variable {authn_config.private_key_env_var_name} is not set")
-                assertion_provider = StaticPrivateKeyAssertionProvider(private_key)
-                assertion_provider.client_id = config.client_id
-                assertion_provider.token_endpoint = config.token_endpoint
-                assertion_provider.scope = scope
-                builder.client_assertion_provider(assertion_provider)
-
-        elif authn_method == TokenAuthnMethod.PLUGIN:
+        config = config or cls._idaas_client_config
+        auth = config.authn_configuration
+        if auth is not None and auth.authn_method == TokenAuthnMethod.PLUGIN:
             raise ConfigException(
-                ErrorCode.UNSUPPORTED_AUTHENTICATION_METHOD,
-                f"Unsupported authentication method: {authn_method} for token exchange",
+                ErrorCode.UNSUPPORTED_AUTHENTICATION_METHOD, "PLUGIN does not implement token exchange"
             )
-
-        else:
-            raise ConfigException(
-                ErrorCode.UNSUPPORTED_AUTHENTICATION_METHOD, f"Unsupported authentication method: {authn_method}"
-            )
-
-        return builder.build()
+        return configure_builder(config, scope, IDaaSMachineTokenExchangeCredentialProviderBuilder(), source).build()
 
     @classmethod
-    def get_developer_api_endpoint(cls) -> str:
-        """
-        Get the developer API endpoint.
-
-        Returns:
-            The developer API endpoint.
-
-        Raises:
-            ConfigException: If factory has not been initialized.
-        """
-        if not cls._initialized:
-            raise ConfigException(
-                ErrorCode.IDAAS_CREDENTIAL_PROVIDER_FACTORY_NOT_INIT,
-                "IDaaS Credential Provider Factory has not been initialized.",
-            )
-        return cls._idaas_client_config.developer_api_endpoint
-
-    @classmethod
-    def get_openapi_endpoint(cls) -> str:
-        if not cls._initialized:
-            raise ConfigException(
-                ErrorCode.IDAAS_CREDENTIAL_PROVIDER_FACTORY_NOT_INIT,
-                "IDaaS Credential Provider Factory has not been initialized.",
-            )
-        return cls._idaas_client_config.openapi_endpoint
+    @contextmanager
+    def _plugin_call(cls, generation: _Initialization) -> Iterator[None]:
+        with cls._lock:
+            if generation is not cls._initialization and generation is not cls._generation:
+                raise ConfigException("CredentialProviderClosed", "Plugin identity is no longer active")
+            cls._plugin_calls[generation] = cls._plugin_calls.get(generation, 0) + 1
+        binding = cls._identity_context.set(generation)
+        try:
+            yield
+        finally:
+            cls._identity_context.reset(binding)
+            with cls._lock:
+                cls._plugin_calls[generation] -= 1
+                if cls._plugin_calls[generation] == 0:
+                    del cls._plugin_calls[generation]
 
     @classmethod
+    def _check_identity_reader(cls) -> Optional[_Initialization]:
+        bound = cls._identity_context.get()
+        if bound is not None:
+            if bound is not cls._initialization and bound is not cls._generation:
+                raise ConfigException("CredentialProviderClosed", "Factory identity is no longer active")
+        elif any(call is not cls._initialization and call is not cls._generation for call in cls._plugin_calls):
+            # A worker without a context could belong to the retired plugin or the new identity.
+            raise ConfigException("AmbiguousPluginContext", "Use the configuration snapshot from the plugin callback")
+        return bound
+
+    @classmethod
+    def _readable_config(cls) -> IDaaSClientConfig:
+        bound = cls._check_identity_reader()
+        if bound is not None and bound.config is not None:
+            return bound.config
+        if cls._initialized:
+            return cls._idaas_client_config
+        attempt = cls._initialization
+        if attempt is not None and attempt.config is not None and attempt.uses_plugin():
+            return attempt.config
+        raise ConfigException(
+            ErrorCode.IDAAS_CREDENTIAL_PROVIDER_FACTORY_NOT_INIT, "IDaaS Credential Provider Factory is not initialized"
+        )
+
+    @classmethod
+    @_synchronized
+    def get_developer_api_endpoint(cls) -> Optional[str]:
+        """Return the configured Developer API endpoint."""
+        return cls._readable_config().developer_api_endpoint
+
+    @classmethod
+    @_synchronized
+    def get_openapi_endpoint(cls) -> Optional[str]:
+        """Return the configured OpenAPI endpoint."""
+        return cls._readable_config().openapi_endpoint
+
+    @classmethod
+    @_synchronized
     def get_idaas_instance_id(cls) -> str:
-        """
-        Get the IDaaS instance ID.
-
-        Returns:
-            The IDaaS instance ID.
-
-        Raises:
-            ConfigException: If factory has not been initialized.
-        """
-        if not cls._initialized:
-            raise ConfigException(
-                ErrorCode.IDAAS_CREDENTIAL_PROVIDER_FACTORY_NOT_INIT,
-                "IDaaS Credential Provider Factory has not been initialized.",
-            )
-        return cls._idaas_client_config.idaas_instance_id
+        """Return the configured IDaaS instance ID."""
+        return cls._readable_config().idaas_instance_id or ""
 
     @classmethod
+    @_synchronized
     def get_client_id(cls) -> str:
-        """
-        Get the client ID.
-
-        Returns:
-            The client ID.
-
-        Raises:
-            ConfigException: If factory has not been initialized.
-        """
-        if not cls._initialized:
-            raise ConfigException(
-                ErrorCode.IDAAS_CREDENTIAL_PROVIDER_FACTORY_NOT_INIT,
-                "IDaaS Credential Provider Factory has not been initialized.",
-            )
-        return cls._idaas_client_config.client_id
+        """Return the configured client ID."""
+        return cls._readable_config().client_id or ""
 
     @classmethod
-    def get_http_config(cls) -> HttpConfiguration:
-        """
-        Get the HTTP configuration.
+    @_synchronized
+    def get_http_config(cls) -> Optional[HttpConfiguration]:
+        """Return a snapshot of the configured HTTP options."""
+        http = cls._readable_config().http_configuration
+        return HttpConfiguration.copy(http) if http is not None else None
 
-        Returns:
-            The HTTP configuration.
+    @staticmethod
+    def _close_provider(provider: object) -> None:
+        close = getattr(provider, "close", None)
+        if callable(close):
+            close()
 
-        Raises:
-            ConfigException: If factory has not been initialized.
-        """
-        if not cls._initialized:
-            raise ConfigException(
-                ErrorCode.IDAAS_CREDENTIAL_PROVIDER_FACTORY_NOT_INIT,
-                "IDaaS Credential Provider Factory has not been initialized.",
-            )
-        return cls._idaas_client_config.http_configuration
+    @classmethod
+    @_synchronized
+    def get_client_config(cls) -> IDaaSClientConfig:
+        """Return a configuration snapshot. Pass it to plugin work that outlives the callback."""
+        config = IDaaSClientConfig()
+        config.assign(cls._readable_config())
+        return config
 
     @classmethod
     def reset(cls) -> None:
-        """Reset the factory state (useful for testing)."""
-        cls._initialized = False
-        cls._idaas_client_config = IDaaSClientConfig()
-        cls._human_federate_credential_oidc_token_provider = None
-        cls._credential_providers.clear()
-        cls._token_exchange_providers.clear()
+        """Retire this generation, including pending warmup and scope creation."""
+        with cls._lock:
+            cls._generation = object()
+            attempt = cls._initialization
+            cls._initialization = None
+            if attempt is not None:
+                attempt.cancelled.set()
+                attempt.done.set_exception(ConfigException("CredentialProviderClosed", "Factory was reset"))
+            for future, _ in cls._provider_creations.values():
+                if not future.done():
+                    future.set_exception(ConfigException("CredentialProviderClosed", "Factory was reset"))
+            cls._provider_creations.clear()
+            providers = [
+                *cls._credential_providers.values(),
+                *cls._token_exchange_providers.values(),
+                cls._human_federate_credential_oidc_token_provider,
+                attempt.source if attempt else None,
+            ]
+            cls._initialized = False
+            cls._human_federate_credential_oidc_token_provider = None
+            cls._idaas_client_config = IDaaSClientConfig()
+            cls._credential_providers.clear()
+            cls._token_exchange_providers.clear()
+        for provider in providers:
+            cls._close_provider(provider)

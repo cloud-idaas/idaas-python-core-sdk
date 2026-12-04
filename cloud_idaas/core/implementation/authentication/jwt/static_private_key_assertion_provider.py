@@ -5,12 +5,16 @@ This module provides a JWT client assertion provider that uses
 private key for signing.
 """
 
+import hashlib
+import threading
 import uuid
-from typing import Optional
+from typing import Callable, Optional, Union
 
 from cloud_idaas.core.constants import ErrorCode
 from cloud_idaas.core.exceptions import CredentialException
+from cloud_idaas.core.http._diagnostics import read_credential_source
 from cloud_idaas.core.provider.jwt_client_assertion_provider import JwtClientAssertionProvider
+from cloud_idaas.core.util._authentication_validation import validate_pca_key
 from cloud_idaas.core.util.pki_util import PkiUtil
 
 
@@ -22,22 +26,44 @@ class StaticPrivateKeyAssertionProvider(JwtClientAssertionProvider):
     using a private key.
     """
 
-    def __init__(self, private_key_string: str):
+    def __init__(self, private_key_string: Union[str, Callable[[], str]], *, certificate: Optional[str] = None):
         """
         Initialize the static private key assertion provider.
 
         Args:
-            private_key_string: The private key in PEM format.
+            private_key_string: A PEM key or a callable returning the current PEM key.
+            certificate: Optional PCA leaf certificate to match against the signing key.
         """
-        self._private_key_string = private_key_string
-        try:
-            self._private_key = PkiUtil.parse_private_key_from_pem(private_key_string)
-        except Exception as e:
-            raise CredentialException(error_message=f"Failed to parse private key: {e}", cause=e) from e
+        self._certificate = certificate
+        self._key_supplier = private_key_string if callable(private_key_string) else None
+        pem = read_credential_source(private_key_string) if callable(private_key_string) else private_key_string
+        self._private_key = self._parse_key(pem)
+        self._fingerprint = hashlib.sha256(pem.encode()).digest() if self._key_supplier else b""
+        self._key_lock = threading.Lock()
 
         self._client_id: Optional[str] = None
         self._token_endpoint: Optional[str] = None
         self._scope: Optional[str] = None
+
+    def _parse_key(self, pem: str):
+        try:
+            key = PkiUtil.parse_private_key_from_pem(pem)
+        except (ValueError, TypeError):
+            raise CredentialException(error_message="Failed to parse private key") from None
+        if self._certificate is not None:
+            validate_pca_key(self._certificate, key)
+        return key
+
+    def _signing_key(self):
+        if self._key_supplier is None:
+            return self._private_key
+        with self._key_lock:
+            pem = read_credential_source(self._key_supplier)
+            fingerprint = hashlib.sha256(pem.encode()).digest()
+            if fingerprint != self._fingerprint:
+                self._private_key = self._parse_key(pem)
+                self._fingerprint = fingerprint
+            return self._private_key
 
     @property
     def client_id(self) -> Optional[str]:
@@ -79,6 +105,7 @@ class StaticPrivateKeyAssertionProvider(JwtClientAssertionProvider):
         Raises:
             CredentialException: If assertion generation fails.
         """
+        key = self._signing_key()
         try:
             from datetime import datetime, timedelta, timezone
 
@@ -101,16 +128,16 @@ class StaticPrivateKeyAssertionProvider(JwtClientAssertionProvider):
 
             # Determine algorithm based on key type and size/curve
             algorithm = None
-            if isinstance(self._private_key, rsa.RSAPrivateKey):
-                key_size = self._private_key.key_size
-                if key_size <= 2048:
+            if isinstance(key, rsa.RSAPrivateKey):
+                key_size = key.key_size
+                if self._certificate is None or key_size <= 2048:
                     algorithm = "RS256"
                 elif key_size <= 3072:
                     algorithm = "RS384"
                 else:
                     algorithm = "RS512"
-            elif isinstance(self._private_key, ec.EllipticCurvePrivateKey):
-                curve = self._private_key.curve
+            elif isinstance(key, ec.EllipticCurvePrivateKey):
+                curve = key.curve
                 if isinstance(curve, ec.SECP256R1):
                     algorithm = "ES256"
                 elif isinstance(curve, ec.SECP384R1):
@@ -118,14 +145,16 @@ class StaticPrivateKeyAssertionProvider(JwtClientAssertionProvider):
                 elif isinstance(curve, ec.SECP521R1):
                     algorithm = "ES512"
                 else:
-                    raise CredentialException(ErrorCode.NOT_SUPPORTED_WEB_KEY, f"Unsupported EC curve: {curve.name}")
+                    raise CredentialException(
+                        ErrorCode.NOT_SUPPORTED_WEB_KEY.value, f"Unsupported EC curve: {curve.name}"
+                    )
             else:
                 raise CredentialException(
-                    ErrorCode.NOT_SUPPORTED_WEB_KEY, f"Not supported web key: {type(self._private_key)}"
+                    ErrorCode.NOT_SUPPORTED_WEB_KEY.value, f"Not supported web key: {type(key)}"
                 )
 
             # Sign with private key
-            return jwt.encode(claims, self._private_key, algorithm=algorithm)
+            return jwt.encode(claims, key, algorithm=algorithm)
 
         except ImportError as e:
             raise CredentialException(

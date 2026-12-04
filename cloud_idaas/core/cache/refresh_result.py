@@ -21,8 +21,11 @@ class RefreshResult(Generic[T]):
     """
 
     def __init__(
-        self, value: T, stale_time: Optional[datetime] = None, prefetch_time: Optional[datetime] = None,
-        *, expires_at: Optional[datetime] = None,
+        self,
+        value: T,
+        stale_time: Optional[datetime] = None,
+        prefetch_time: Optional[datetime] = None,
+        expires_at: Optional[datetime] = None,
     ):
         """
         Constructs a new RefreshResult instance.
@@ -31,11 +34,18 @@ class RefreshResult(Generic[T]):
             value: The actual cached value.
             stale_time: Expiration time, after which all threads will block waiting for update.
             prefetch_time: Prefetch time, after which prefetch operation will be triggered.
+            expires_at: Hard credential expiration, if known.
         """
-        self._expires_at = expires_at
         self._value = value
         self._stale_time = stale_time
         self._prefetch_time = prefetch_time
+        self._expires_at = expires_at
+        self._proportional_refresh = False
+
+    @property
+    def expires_at(self) -> Optional[datetime]:
+        """Return the real expiry deadline, independent of refresh thresholds."""
+        return self._expires_at
 
     @property
     def value(self) -> T:
@@ -52,11 +62,6 @@ class RefreshResult(Generic[T]):
         """Gets the prefetch time."""
         return self._prefetch_time
 
-    @property
-    def expires_at(self) -> Optional[datetime]:
-        """Hard expiration, if supplied by the issuer."""
-        return self._expires_at
-
     @classmethod
     def from_expiration(cls, value: T, now: datetime, expires_at: datetime) -> "RefreshResult[T]":
         """Schedule refresh from timezone-aware timestamps, raising ValueError for an invalid lifetime."""
@@ -67,7 +72,9 @@ class RefreshResult(Generic[T]):
         remaining = expires_at - now
         if remaining <= timedelta(0):
             raise ValueError("Credential has already expired")
-        return cls(value, expires_at - remaining / 5, expires_at - remaining / 3, expires_at=expires_at)
+        result = cls(value, expires_at - remaining / 5, expires_at - remaining / 3, expires_at=expires_at)
+        result._proportional_refresh = True
+        return result
 
     def __eq__(self, other) -> bool:
         """Check equality with another RefreshResult."""
@@ -86,7 +93,7 @@ class RefreshResult(Generic[T]):
 
     def __repr__(self) -> str:
         """String representation of this RefreshResult."""
-        return f"RefreshResult[value={self._value}, stale_time={self._stale_time}, prefetch_time={self._prefetch_time}]"
+        return f"RefreshResult[value=<redacted>, stale_time={self._stale_time}, prefetch_time={self._prefetch_time}]"
 
     @staticmethod
     def builder(value: T) -> "RefreshResultBuilder[T]":
@@ -115,6 +122,12 @@ class RefreshResultBuilder(Generic[T]):
         self._value = value
         self._stale_time: Optional[datetime] = None
         self._prefetch_time: Optional[datetime] = None
+        self._expires_at: Optional[datetime] = None
+
+    def expires_at(self, expires_at: datetime) -> "RefreshResultBuilder[T]":
+        """Set the real expiry deadline and return this builder."""
+        self._expires_at = expires_at
+        return self
 
     def stale_time(self, stale_time: datetime) -> "RefreshResultBuilder[T]":
         """
@@ -149,4 +162,4 @@ class RefreshResultBuilder(Generic[T]):
         Returns:
             A RefreshResult instance with the configured values.
         """
-        return RefreshResult(self._value, self._stale_time, self._prefetch_time)
+        return RefreshResult(self._value, self._stale_time, self._prefetch_time, self._expires_at)

@@ -1,0 +1,16 @@
+{
+  "idaasInstanceId": "idaas_example",
+  "clientId": "app_target",
+  "issuer": "https://login.example.invalid",
+  "tokenEndpoint": "https://login.example.invalid/token",
+  "deviceAuthorizationEndpoint": "https://login.example.invalid/device",
+  "developerApiEndpoint": "https://pam.example.invalid",
+  "scope": "pam.example.invalid|role:read",
+  "authnConfiguration": {
+    "identityType": "HUMAN",
+    "authnMethod": "OIDC",
+    "clientDeployEnvironment": "COMPUTER",
+    "humanAuthenticateClientId": "iap_developer",
+    "applicationFederatedCredentialName": "human-federation"
+  }
+}

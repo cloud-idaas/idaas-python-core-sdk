@@ -1,6 +1,15 @@
+import re
+
+import pytest
+
 from cloud_idaas.core.constants import ErrorCode
 from cloud_idaas.core.exceptions import ConfigException
 from cloud_idaas.core.util.scope_util import ScopeUtil
+
+
+@pytest.mark.parametrize("scope", re.findall(r'"([^"\n]+)" -> valid', ScopeUtil.validate_scope.__doc__))
+def test_documented_valid_scope_examples(scope):
+    ScopeUtil.validate_scope(scope)
 
 
 class TestScopeUtil:

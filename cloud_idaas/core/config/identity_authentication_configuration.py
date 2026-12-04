@@ -244,53 +244,36 @@ class IdentityAuthenticationConfiguration:
         authn_config = cls()
         if data is not None:
             # Normalize keys: convert camelCase to snake_case for lookup
-            normalized_data = {}
-            for key, value in data.items():
-                normalized_key = StringUtil.camel_to_snake(key)
-                normalized_data[normalized_key] = value
-
-            # Handle identity_type
-            identity_value = normalized_data.get("identity_type")
-            try:
-                authn_config.identity_type = AuthenticationIdentityEnum(identity_value)
-            except ValueError:
-                pass  # Invalid identity_type, keep default
-
-            # Handle authn_method
-            authn_method_str = normalized_data.get("authn_method")
-            if authn_method_str and isinstance(authn_method_str, str):
-                try:
-                    authn_config.authn_method = TokenAuthnMethod(authn_method_str)
-                except ValueError:
-                    pass  # Invalid authn_method, keep default
-
-            if "client_secret_env_var_name" in normalized_data:
-                authn_config.client_secret_env_var_name = normalized_data["client_secret_env_var_name"]
-            if "private_key_env_var_name" in normalized_data:
-                authn_config.private_key_env_var_name = normalized_data["private_key_env_var_name"]
-            if "application_federated_credential_name" in normalized_data:
-                authn_config.application_federated_credential_name = normalized_data[
-                    "application_federated_credential_name"
-                ]
-
-            # Handle client_deploy_environment
-            client_deploy_env_str = normalized_data.get("client_deploy_environment")
-            if client_deploy_env_str and isinstance(client_deploy_env_str, str):
-                try:
-                    authn_config.client_deploy_environment = ClientDeployEnvironmentEnum(client_deploy_env_str)
-                except ValueError:
-                    pass  # Invalid client_deploy_environment, keep default
-
-            if "oidc_token_file_path_env_var_name" in normalized_data:
-                authn_config.oidc_token_file_path_env_var_name = normalized_data["oidc_token_file_path_env_var_name"]
-            if "oidc_token_file_path" in normalized_data:
-                authn_config.oidc_token_file_path = normalized_data["oidc_token_file_path"]
-            if "client_x509_certificate" in normalized_data:
-                authn_config.client_x509_certificate = normalized_data["client_x509_certificate"]
-            if "x509_cert_chains" in normalized_data:
-                authn_config.x509_cert_chains = normalized_data["x509_cert_chains"]
-            if "human_authenticate_client_id" in normalized_data:
-                authn_config.human_authenticate_client_id = normalized_data["human_authenticate_client_id"]
-            if "plugin_name" in normalized_data:
-                authn_config.plugin_name = normalized_data["plugin_name"]
+            normalized_data = {StringUtil.camel_to_snake(key): value for key, value in data.items()}
+            if "identity_type" in normalized_data:
+                authn_config.identity_type = cls._enum_or_original(
+                    AuthenticationIdentityEnum, normalized_data["identity_type"]
+                )
+            for field, enum_type in (
+                ("authn_method", TokenAuthnMethod),
+                ("client_deploy_environment", ClientDeployEnvironmentEnum),
+            ):
+                value = normalized_data.get(field)
+                if isinstance(value, str) and value:
+                    setattr(authn_config, field, cls._enum_or_original(enum_type, value))
+            for field in (
+                "client_secret_env_var_name",
+                "private_key_env_var_name",
+                "application_federated_credential_name",
+                "oidc_token_file_path_env_var_name",
+                "oidc_token_file_path",
+                "client_x509_certificate",
+                "x509_cert_chains",
+                "human_authenticate_client_id",
+                "plugin_name",
+            ):
+                if field in normalized_data:
+                    setattr(authn_config, field, normalized_data[field])
         return authn_config
+
+    @staticmethod
+    def _enum_or_original(enum_type, value):
+        try:
+            return enum_type(value)
+        except ValueError:
+            return value

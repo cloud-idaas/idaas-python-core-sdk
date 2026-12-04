@@ -12,8 +12,8 @@ from typing import Optional
 from cloud_idaas.core.cache.refresh_result import RefreshResult
 from cloud_idaas.core.cache.stale_value_behavior import StaleValueBehavior
 from cloud_idaas.core.constants import HttpConstants
-from cloud_idaas.core.exceptions import EncodingException
-from cloud_idaas.core.http.default_http_client import DefaultHttpClient
+from cloud_idaas.core.exceptions import CredentialException, EncodingException
+from cloud_idaas.core.http.default_http_client import HttpClientFactory
 from cloud_idaas.core.http.http_method import HttpMethod
 from cloud_idaas.core.http.http_request import HttpRequest
 from cloud_idaas.core.implementation.abstract_refreshed_credential_provider import AbstractRefreshedCredentialProvider
@@ -27,8 +27,13 @@ logger = logging.getLogger(__name__)
 ECS_META_SERVER_PKCS7_TOKEN_URL = "http://100.100.100.200/latest/api/token"
 ECS_META_SERVER_PKCS7_URL_TEMPLATE = "http://100.100.100.200/latest/dynamic/instance-identity/pkcs7?audience=%s"
 
-# Default HTTP client
-_HTTP_CLIENT = DefaultHttpClient()
+
+class _MetadataHttpClient:
+    def send(self, request):
+        return HttpClientFactory.send(request)
+
+
+_HTTP_CLIENT = _MetadataHttpClient()
 
 
 class AlibabaCloudEcsAttestedDocumentProvider(AbstractRefreshedCredentialProvider[str], Pkcs7AttestedDocumentProvider):
@@ -59,7 +64,7 @@ class AlibabaCloudEcsAttestedDocumentProvider(AbstractRefreshedCredentialProvide
         return self._meta_server_url_template
 
     @property
-    def idaas_instance_id(self) -> str:
+    def idaas_instance_id(self) -> Optional[str]:
         """Get the IDaaS instance ID."""
         return self._idaas_instance_id
 
@@ -133,7 +138,7 @@ class AlibabaCloudEcsAttestedDocumentProvider(AbstractRefreshedCredentialProvide
 
         # Get token from metadata service
         token_headers = {
-            HttpConstants.X_ALIYUN_ECS_METADATA_TOKEN_TTL_SECONDS: str(self._default_document_effective_seconds)
+            HttpConstants.X_ALIYUN_ECS_METADATA_TOKEN_TTL_SECONDS: [str(self._default_document_effective_seconds)]
         }
         token_request = (
             HttpRequest.builder()
@@ -145,9 +150,11 @@ class AlibabaCloudEcsAttestedDocumentProvider(AbstractRefreshedCredentialProvide
 
         token_response = _HTTP_CLIENT.send(token_request)
         token = token_response.body
+        if not isinstance(token, str) or not token.strip():
+            raise CredentialException("EmptyEcsMetadataToken", "Empty ECS metadata session token")
 
         # Get attested document from metadata service
-        doc_headers = {HttpConstants.X_ALIYUN_ECS_METADATA_TOKEN: token}
+        doc_headers = {HttpConstants.X_ALIYUN_ECS_METADATA_TOKEN: [token]}
         doc_request = (
             HttpRequest.builder()
             .url(self._meta_server_url_template % audience_parameter)
@@ -157,6 +164,8 @@ class AlibabaCloudEcsAttestedDocumentProvider(AbstractRefreshedCredentialProvide
         )
 
         doc_response = _HTTP_CLIENT.send(doc_request)
+        if not isinstance(doc_response.body, str) or not doc_response.body.strip():
+            raise CredentialException("EmptyEcsIdentityDocument", "Empty ECS identity document")
 
         # Calculate timing
         from datetime import timezone
@@ -168,7 +177,13 @@ class AlibabaCloudEcsAttestedDocumentProvider(AbstractRefreshedCredentialProvide
             self._signing_time + self._default_document_effective_seconds // 2, tz=timezone.utc
         )
 
-        return RefreshResult.builder(doc_response.body).stale_time(stale_time).prefetch_time(prefetch_time).build()
+        return (
+            RefreshResult.builder(doc_response.body)
+            .stale_time(stale_time)
+            .prefetch_time(prefetch_time)
+            .expires_at(stale_time)
+            .build()
+        )
 
     @staticmethod
     def builder() -> "AlibabaCloudEcsAttestedDocumentProviderBuilder":
@@ -183,7 +198,7 @@ class AlibabaCloudEcsAttestedDocumentProviderBuilder:
         """Initialize the builder."""
         self._meta_server_pkcs7_url_template: str = ECS_META_SERVER_PKCS7_URL_TEMPLATE
         self._idaas_instance_id: Optional[str] = None
-        self._default_document_effective_seconds = 3600
+        self._default_document_effective_seconds: int = 3600
         self._async_credential_update_enabled = False
         self._stale_value_behavior = StaleValueBehavior.STRICT
 

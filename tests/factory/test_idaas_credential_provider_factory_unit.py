@@ -41,6 +41,7 @@ class TestIDaaSCredentialProviderFactory(unittest.TestCase):
         """Test init method when factory is already initialized."""
         # First initialization
         config = IDaaSClientConfig()
+        config.scope = "api|read"
         config.idaas_instance_id = "test-instance"
         config.client_id = "test-client"
         config.issuer = "https://example.com"
@@ -69,14 +70,14 @@ class TestIDaaSCredentialProviderFactory(unittest.TestCase):
         "cloud_idaas.core.factory.idaas_credential_provider_factory.IDaaSCredentialProviderFactory._validate_http_config"
     )
     @patch(
-        "cloud_idaas.core.factory.idaas_credential_provider_factory.IDaaSCredentialProviderFactory._init_credential_provider"
+        "cloud_idaas.core.factory.idaas_credential_provider_factory.IDaaSCredentialProviderFactory._create_credential_provider"
     )
     def test_init_success(
         self, mock_init_credential, mock_validate_http, mock_validate_client, mock_json_util, mock_config_reader
     ):
         """Test init method with successful configuration loading."""
         mock_config_reader.get_config_as_string.return_value = '{"idaas_instance_id": "test", "client_id": "client"}'
-        mock_json_util.parse_object.return_value = IDaaSClientConfig()
+        mock_json_util.parse_object.return_value = IDaaSClientConfig.from_dict({"scope": "api|read"})
 
         # Mock the validation methods
         mock_validate_client.return_value = None
@@ -90,7 +91,7 @@ class TestIDaaSCredentialProviderFactory(unittest.TestCase):
 
     @patch("cloud_idaas.core.factory.idaas_credential_provider_factory.ConfigReader")
     @patch(
-        "cloud_idaas.core.factory.idaas_credential_provider_factory.IDaaSCredentialProviderFactory._init_credential_provider"
+        "cloud_idaas.core.factory.idaas_credential_provider_factory.IDaaSCredentialProviderFactory._create_credential_provider"
     )
     def test_init_failure_raises_config_exception(self, mock_init_credential, mock_config_reader):
         """Test init method raises ConfigException when initialization fails."""
@@ -110,7 +111,7 @@ class TestIDaaSCredentialProviderFactory(unittest.TestCase):
         "cloud_idaas.core.factory.idaas_credential_provider_factory.IDaaSCredentialProviderFactory._validate_http_config"
     )
     @patch(
-        "cloud_idaas.core.factory.idaas_credential_provider_factory.IDaaSCredentialProviderFactory._init_credential_provider"
+        "cloud_idaas.core.factory.idaas_credential_provider_factory.IDaaSCredentialProviderFactory._create_credential_provider"
     )
     def test_init_with_custom_config_path(
         self, mock_init_credential, mock_validate_http, mock_validate_client, mock_json_util, mock_config_reader
@@ -118,7 +119,7 @@ class TestIDaaSCredentialProviderFactory(unittest.TestCase):
         """Test init method with custom config path parameter."""
         custom_path = "/custom/path/to/config.json"
         mock_config_reader.get_config_as_string.return_value = '{"idaas_instance_id": "test", "client_id": "client"}'
-        mock_json_util.parse_object.return_value = IDaaSClientConfig()
+        mock_json_util.parse_object.return_value = IDaaSClientConfig.from_dict({"scope": "api|read"})
 
         # Mock the validation methods
         mock_validate_client.return_value = None
@@ -134,6 +135,7 @@ class TestIDaaSCredentialProviderFactory(unittest.TestCase):
     def test_init_with_config_success(self):
         """Test init_with_config method with valid configuration."""
         config = IDaaSClientConfig()
+        config.scope = "api|read"
         config.idaas_instance_id = "test-instance"
         config.client_id = "test-client"
         config.issuer = "https://example.com"
@@ -156,6 +158,7 @@ class TestIDaaSCredentialProviderFactory(unittest.TestCase):
     def test_init_with_config_when_already_initialized(self):
         """Test init_with_config method when already initialized."""
         config = IDaaSClientConfig()
+        config.scope = "api|read"
         config.idaas_instance_id = "test-instance"
         config.client_id = "test-client"
         config.issuer = "https://example.com"
@@ -218,6 +221,7 @@ class TestIDaaSCredentialProviderFactory(unittest.TestCase):
         """Test reset method clears the factory state."""
         # Set up some state
         config = IDaaSClientConfig()
+        config.scope = "api|read"
         config.idaas_instance_id = "test-instance"
         config.client_id = "test-client"
         config.issuer = "https://example.com"
@@ -247,6 +251,7 @@ class TestIDaaSCredentialProviderFactory(unittest.TestCase):
     def test_get_idaas_credential_provider_after_init(self):
         """Test get_idaas_credential_provider returns credential provider after initialization."""
         config = IDaaSClientConfig()
+        config.scope = "api|read"
         config.idaas_instance_id = "test-instance"
         config.client_id = "test-client"
         config.issuer = "https://example.com"
@@ -274,12 +279,13 @@ class TestIDaaSCredentialProviderFactory(unittest.TestCase):
 
             provider = IDaaSCredentialProviderFactory.get_idaas_credential_provider()
 
-            self.assertEqual(provider, mock_provider)
-            mock_create.assert_called_once_with("api://test|scope")
+            self.assertIs(provider, IDaaSCredentialProviderFactory._credential_providers["api://test|scope"])
+            mock_create.assert_not_called()  # Default scope was already warmed during initialization.
 
     def test_get_idaas_credential_provider_by_scope_after_init(self):
         """Test get_idaas_credential_provider_by_scope returns credential provider after initialization."""
         config = IDaaSClientConfig()
+        config.scope = "api|read"
         config.idaas_instance_id = "test-instance"
         config.client_id = "test-client"
         config.issuer = "https://example.com"
@@ -308,11 +314,14 @@ class TestIDaaSCredentialProviderFactory(unittest.TestCase):
             provider = IDaaSCredentialProviderFactory.get_idaas_credential_provider_by_scope("api://test|scope")
 
             self.assertEqual(provider, mock_provider)
-            mock_create.assert_called_once_with("api://test|scope")
+            mock_create.assert_called_once()
+            self.assertEqual(mock_create.call_args.args[0], "api://test|scope")
+            self.assertEqual(mock_create.call_args.args[1].client_id, config.client_id)
 
     def test_get_developer_api_endpoint_after_init(self):
         """Test get_developer_api_endpoint returns correct value after initialization."""
         config = IDaaSClientConfig()
+        config.scope = "api|read"
         config.idaas_instance_id = "test-instance"
         config.client_id = "test-client"
         config.issuer = "https://example.com"
@@ -337,6 +346,7 @@ class TestIDaaSCredentialProviderFactory(unittest.TestCase):
     def test_get_idaas_instance_id_after_init(self):
         """Test get_idaas_instance_id returns correct value after initialization."""
         config = IDaaSClientConfig()
+        config.scope = "api|read"
         config.idaas_instance_id = "test-instance"
         config.client_id = "test-client"
         config.issuer = "https://example.com"
@@ -361,6 +371,7 @@ class TestIDaaSCredentialProviderFactory(unittest.TestCase):
     def test_get_http_config_after_init(self):
         """Test get_http_config returns correct value after initialization."""
         config = IDaaSClientConfig()
+        config.scope = "api|read"
         config.idaas_instance_id = "test-instance"
         config.client_id = "test-client"
         config.issuer = "https://example.com"
@@ -390,6 +401,7 @@ class TestIDaaSCredentialProviderFactory(unittest.TestCase):
         """Test _create_credential_provider with CLIENT_SECRET_BASIC method."""
         # Setup configuration
         config = IDaaSClientConfig()
+        config.scope = "api|read"
         config.client_id = "test-client"
         config.token_endpoint = "https://example.com/token"
 
@@ -429,6 +441,7 @@ class TestIDaaSCredentialProviderFactory(unittest.TestCase):
         """Test _create_credential_provider with CLIENT_SECRET_POST method."""
         # Setup configuration
         config = IDaaSClientConfig()
+        config.scope = "api|read"
         config.client_id = "test-client"
         config.token_endpoint = "https://example.com/token"
 
@@ -468,6 +481,7 @@ class TestIDaaSCredentialProviderFactory(unittest.TestCase):
         """Test _create_credential_provider raises exception for unsupported authentication method."""
         # Setup configuration
         config = IDaaSClientConfig()
+        config.scope = "api|read"
         config.client_id = "test-client"
         config.token_endpoint = "https://example.com/token"
 
@@ -505,6 +519,7 @@ class TestIDaaSCredentialProviderFactory(unittest.TestCase):
         """Test _create_token_exchange_credential_provider with CLIENT_SECRET_POST."""
         # Setup configuration
         config = IDaaSClientConfig()
+        config.scope = "api|read"
         config.client_id = "test-client"
         config.token_endpoint = "https://example.com/token"
 
@@ -541,15 +556,14 @@ class TestIDaaSCredentialProviderFactory(unittest.TestCase):
     @patch(
         "cloud_idaas.core.implementation.idaas_machine_token_exchange_credential_provider.IDaaSMachineTokenExchangeCredentialProviderBuilder"
     )
-    @patch(
-        "cloud_idaas.core.implementation.authentication.jwt.static_private_key_assertion_provider.StaticPrivateKeyAssertionProvider"
-    )
+    @patch("cloud_idaas.core.factory._authentication_builder.StaticPrivateKeyAssertionProvider")
     def test_create_token_exchange_credential_provider_private_key_jwt(
         self, mock_assertion_provider_class, mock_builder_class
     ):
         """Test _create_token_exchange_credential_provider with PRIVATE_KEY_JWT."""
         # Setup configuration
         config = IDaaSClientConfig()
+        config.scope = "api|read"
         config.client_id = "test-client"
         config.token_endpoint = "https://example.com/token"
 
@@ -592,6 +606,7 @@ class TestIDaaSCredentialProviderFactory(unittest.TestCase):
         """Test _create_token_exchange_credential_provider raises exception for unsupported authentication method."""
         # Setup configuration
         config = IDaaSClientConfig()
+        config.scope = "api|read"
         config.client_id = "test-client"
         config.token_endpoint = "https://example.com/token"
 

@@ -14,7 +14,9 @@ from cloud_idaas.core.exceptions import CacheException, CredentialException
 from cloud_idaas.core.util.request_util import RequestUtil
 
 
-@pytest.mark.parametrize("envelope", [{}, {"accessCredentialExpiresAt": None}, {"accessCredentialExpiresAt": 2000000000}])
+@pytest.mark.parametrize(
+    "envelope", [{}, {"accessCredentialExpiresAt": None}, {"accessCredentialExpiresAt": 2000000000}]
+)
 def test_vendor_expiration_can_be_the_limiting_timestamp(envelope):
     vendor = "2030-01-01T00:00:00Z"
     assert RequestUtil.get_pam_sts_expiration(vendor, envelope) == RequestUtil.get_utc_date(vendor)

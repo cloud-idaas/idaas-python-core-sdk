@@ -9,6 +9,9 @@ from cloud_idaas.core import (
     StaticClientSecretAssertionProvider,
 )
 
+TEST_SIGNING_KEY = "test-only-hs256-signing-key-primary"
+OTHER_TEST_SIGNING_KEY = "test-only-hs256-signing-key-secondary"
+
 
 class TestStaticClientSecretAssertionProvider:
     """Test cases for StaticClientSecretAssertionProvider."""
@@ -48,7 +51,7 @@ class TestStaticClientSecretAssertionProvider:
 
     def test_get_client_assertion(self):
         """Test getting client assertion."""
-        provider = StaticClientSecretAssertionProvider(lambda: "test_secret")
+        provider = StaticClientSecretAssertionProvider(lambda: TEST_SIGNING_KEY)
         provider.client_id = "test_client_id"
         provider.token_endpoint = "https://test.com/token"
 
@@ -59,7 +62,7 @@ class TestStaticClientSecretAssertionProvider:
 
     def test_get_client_assertion_generates_valid_jwt(self):
         """Test that client assertion generates valid JWT structure."""
-        provider = StaticClientSecretAssertionProvider(lambda: "test_secret")
+        provider = StaticClientSecretAssertionProvider(lambda: TEST_SIGNING_KEY)
         provider.client_id = "test_client_id"
         provider.token_endpoint = "https://test.com/token"
 
@@ -71,11 +74,11 @@ class TestStaticClientSecretAssertionProvider:
 
     def test_get_client_assertion_with_different_secrets(self):
         """Test that different secrets produce different assertions."""
-        provider1 = StaticClientSecretAssertionProvider(lambda: "secret1")
+        provider1 = StaticClientSecretAssertionProvider(lambda: TEST_SIGNING_KEY)
         provider1.client_id = "test_client_id"
         provider1.token_endpoint = "https://test.com/token"
 
-        provider2 = StaticClientSecretAssertionProvider(lambda: "secret2")
+        provider2 = StaticClientSecretAssertionProvider(lambda: OTHER_TEST_SIGNING_KEY)
         provider2.client_id = "test_client_id"
         provider2.token_endpoint = "https://test.com/token"
 

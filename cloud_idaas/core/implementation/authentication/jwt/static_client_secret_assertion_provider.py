@@ -9,6 +9,7 @@ import uuid
 from typing import Callable, Optional
 
 from cloud_idaas.core.exceptions import CredentialException
+from cloud_idaas.core.http._diagnostics import read_credential_source
 from cloud_idaas.core.provider.jwt_client_assertion_provider import JwtClientAssertionProvider
 
 
@@ -78,6 +79,7 @@ class StaticClientSecretAssertionProvider(JwtClientAssertionProvider):
                 error_message="client_id and token_endpoint are required for generating client assertion"
             )
 
+        client_secret = read_credential_source(self._client_secret_supplier)
         try:
             from datetime import datetime, timedelta, timezone
 
@@ -95,7 +97,6 @@ class StaticClientSecretAssertionProvider(JwtClientAssertionProvider):
             }
 
             # Sign with client secret using HMAC-SHA256
-            client_secret = self._client_secret_supplier()
             return jwt.encode(claims, client_secret, algorithm="HS256")
 
         except ImportError as e:

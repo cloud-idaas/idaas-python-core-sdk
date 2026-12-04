@@ -77,6 +77,7 @@ from cloud_idaas.core.http import (
     HttpResponse,
     OAuth2TokenUtil,
 )
+from cloud_idaas.core.http.default_http_client import HttpClientFactory
 
 # Implementation
 from cloud_idaas.core.implementation import (
@@ -97,6 +98,9 @@ from cloud_idaas.core.implementation.authentication import (
     StaticOidcTokenProvider,
     StaticPkcs7AttestedDocumentProvider,
     StaticPrivateKeyAssertionProvider,
+)
+from cloud_idaas.core.implementation.authentication.oidc.human_federated_oidc_token_provider import (
+    HumanFederatedOidcTokenProvider,
 )
 
 # Provider
@@ -130,10 +134,10 @@ from cloud_idaas.core.util import (
 from importlib import metadata  # isort: skip
 
 try:
-    __version__ = metadata.version(__package__)
-except metadata.PackageNotFoundError:
+    __version__ = metadata.version("cloud-idaas-core")
+except Exception:
     # Case where package metadata is not available.
-    __version__ = ""
+    __version__ = "unknown"
 del metadata  # avoids polluting the results of dir(__package__)
 
 __author__ = "AlibabaCloud IDaaS Team"
@@ -187,6 +191,7 @@ __all__ = [
     "HttpResponse",
     "ContentType",
     "HttpClient",
+    "HttpClientFactory",
     "DefaultHttpClient",
     "OAuth2TokenUtil",
     # Provider
@@ -212,6 +217,7 @@ __all__ = [
     "StaticPrivateKeyAssertionProvider",
     "FileOidcTokenProvider",
     "StaticOidcTokenProvider",
+    "HumanFederatedOidcTokenProvider",
     "StaticPkcs7AttestedDocumentProvider",
     "AlibabaCloudEcsAttestedDocumentProvider",
     "AlibabaCloudEcsAttestedDocumentProviderBuilder",

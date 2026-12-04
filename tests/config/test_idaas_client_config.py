@@ -21,7 +21,7 @@ class TestIDaaSClientConfig(unittest.TestCase):
         config = IDaaSClientConfig()
         self.assertIsNone(config.idaas_instance_id)
         self.assertIsNone(config.client_id)
-        self.assertEqual(config.scope, "urn:cloud:idaas:pam|cloud_account:obtain_access_credential")
+        self.assertIsNone(config.scope)
         self.assertIsNone(config.issuer)
         self.assertIsNone(config.token_endpoint)
         self.assertIsNone(config.device_authorization_endpoint)
@@ -101,7 +101,7 @@ class TestIDaaSClientConfig(unittest.TestCase):
         config = IDaaSClientConfig.from_dict({})
         self.assertIsNone(config.idaas_instance_id)
         self.assertIsNone(config.client_id)
-        self.assertEqual(config.scope, "urn:cloud:idaas:pam|cloud_account:obtain_access_credential")
+        self.assertIsNone(config.scope)
 
     def test_from_dict_none(self):
         """Test from_dict with None"""

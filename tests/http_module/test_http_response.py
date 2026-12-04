@@ -58,7 +58,8 @@ class TestHttpResponse(unittest.TestCase):
         repr_str = repr(response)
         self.assertIn("HttpResponse", repr_str)
         self.assertIn("200", repr_str)
-        self.assertIn('{"result": "success"}', repr_str)
+        self.assertNotIn('{"result": "success"}', repr_str)
+        self.assertIn("<redacted>", repr_str)
 
     def test_repr_empty(self):
         """Test __repr__ method with minimal response"""

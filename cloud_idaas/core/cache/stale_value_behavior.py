@@ -13,21 +13,13 @@ class _StrEnum(Enum):
     """
 
     def __str__(self) -> str:
-        return self.value
+        return str(self.value)
 
 
 class StaleValueBehavior(_StrEnum):
-    """
-    Enum for stale value behavior strategy.
-    Defines how to handle stale values when cache refresh fails.
-    """
+    """Policy for a failed refresh once the cached value reaches its stale threshold."""
 
-    """
-    Strict mode: throws exception if refresh fails.
-    """
     STRICT = "STRICT"
-
-    """
-    Lenient mode: allows returning stale value and retries within a certain time.
-    """
+    # Legacy generic caches can fall back to a value without an explicit expiry.
     ALLOW = "ALLOW"
+    LENIENT = "LENIENT"

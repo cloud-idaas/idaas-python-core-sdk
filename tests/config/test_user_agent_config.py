@@ -14,7 +14,7 @@ class TestUserAgentConfig(unittest.TestCase):
         """Test get_user_agent_message returns a valid string"""
         message = UserAgentConfig.get_user_agent_message()
         self.assertIsInstance(message, str)
-        self.assertIn("IDaaS core", message)
+        self.assertIn("idaas-python-core-sdk/", message)
         self.assertIn("Python", message)
         self.assertIn("OS", message)
 

@@ -5,6 +5,9 @@ This module provides utilities for analyzing exceptions.
 """
 
 
+from typing import Optional
+
+
 class ExceptionAnalyzer:
     """
     Utility class for analyzing exceptions.
@@ -26,7 +29,7 @@ class ExceptionAnalyzer:
             True if the target cause exists, False otherwise.
         """
         current_depth = 0
-        cause = throwable
+        cause: Optional[BaseException] = throwable
 
         while cause is not None:
             if isinstance(cause, cause_clazz):

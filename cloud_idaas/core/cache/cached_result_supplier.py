@@ -8,6 +8,7 @@ prefetching strategy and other features.
 import logging
 import random
 import threading
+from concurrent.futures import Future, wait
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Generic, Optional, TypeVar
 
@@ -15,15 +16,16 @@ from cloud_idaas.core.cache.prefetch_strategy import PrefetchStrategy
 from cloud_idaas.core.cache.refresh_result import RefreshResult
 from cloud_idaas.core.cache.stale_value_behavior import StaleValueBehavior
 from cloud_idaas.core.cache.strategy.one_caller_blocks_prefetch_strategy import OneCallerBlocksPrefetchStrategy
-from cloud_idaas.core.exceptions import CacheException, ConcurrentOperationException
+from cloud_idaas.core.exceptions import (
+    CacheException,
+    ConcurrentOperationException,
+    _DeviceAuthorizationInteractionRequired,
+)
 
 T = TypeVar("T")
 
 # Default maximum blocking refresh wait time
 BLOCKING_REFRESH_MAX_WAIT = timedelta(seconds=5)
-
-# Jitter start time
-JITTER_START = timedelta(minutes=5)
 
 # Jitter range
 JITTER_RANGE = timedelta(minutes=5)
@@ -56,17 +58,20 @@ class CachedResultSupplier(Generic[T]):
         prefetch_strategy: Optional[PrefetchStrategy] = None,
         clock: Optional[Callable[[], datetime]] = None,
         stale_value_behavior: StaleValueBehavior = StaleValueBehavior.ALLOW,
+        *,
+        share_refresh: bool = False,
+        shared_refresh_wait: Optional[timedelta] = None,
     ):
         """
         Initialize the CachedResultSupplier.
 
         Args:
             value_supplier: Value supplier, used to retrieve new values.
-            prefetch_strategy: Prefetch strategy. For results with a hard expiration, defaults to
-                OneCallerBlocksPrefetchStrategy. Legacy results without a hard expiration
-                skip prefetch if no strategy is supplied.
+            prefetch_strategy: Defaults to single-caller prefetch for results with a hard deadline.
             clock: Clock source, pluggable for easier testing (defaults to UTC time).
             stale_value_behavior: Stale value behavior strategy.
+            share_refresh: Join an in-flight refresh, including its failure.
+            shared_refresh_wait: Enable sharing and limit how long a caller waits for another refresh.
         """
         self._value_supplier = value_supplier
         self._prefetch_strategy = prefetch_strategy
@@ -77,6 +82,35 @@ class CachedResultSupplier(Generic[T]):
         self._stale_value_behavior = stale_value_behavior
         self._cached_value: Optional[RefreshResult[T]] = None
         self._refresh_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._share_refresh = share_refresh or shared_refresh_wait is not None
+        self._shared_refresh_wait = shared_refresh_wait
+        self._flight: Optional[Future[None]] = None
+        self._flight_owner: Optional[int] = None
+        self._prefetch_handled_value: Optional[RefreshResult[T]] = None
+        self._closed = threading.Event()
+
+    def close(self) -> None:
+        """Close this cache, discard its value, and stop its prefetch strategy."""
+        with self._state_lock:
+            self._closed.set()
+            self._cached_value = None
+            self._prefetch_handled_value = None
+            if self._flight is not None and not self._flight.done():
+                self._flight.set_exception(CacheException("CredentialProviderClosed", "Credential provider is closed"))
+        if self._prefetch_strategy is not None:
+            self._prefetch_strategy.close()
+        else:
+            self._expiration_prefetch_strategy.close()
+
+    def _ensure_open(self) -> None:
+        if self._closed.is_set():
+            raise CacheException("CredentialProviderClosed", "Credential provider is closed")
+
+    def _discard_rejected_value(self) -> None:
+        """Discard a known-invalid credential from the active refresh callback."""
+        self._cached_value = None
+        self._prefetch_handled_value = None
 
     def get(self) -> T:
         """
@@ -89,6 +123,7 @@ class CachedResultSupplier(Generic[T]):
             ConcurrentOperationException: If concurrent operation fails.
             CacheException: If cache refresh fails in strict mode.
         """
+        self._ensure_open()
         local_cached_value = self._cached_value
 
         # Check if cache has expired
@@ -100,25 +135,30 @@ class CachedResultSupplier(Generic[T]):
         if local_cached_value is None:
             raise ConcurrentOperationException()
 
-        if self._should_initiate_cache_prefetch(local_cached_value):
-            if local_cached_value.expires_at is None:
-                if self._prefetch_strategy is not None:
-                    self._prefetch_strategy.prefetch(self._refresh_cache)
-            elif not self._cache_is_stale(local_cached_value):
+        # Prefetch never moves the waiting/expiration boundary.
+        if self._should_initiate_cache_prefetch(local_cached_value) and not self._cache_is_stale(local_cached_value):
+            strategy = (
+                self._expiration_prefetch_strategy
+                if local_cached_value.expires_at is not None
+                else self._prefetch_strategy
+            )
+            if strategy is not None:
                 prefetched = local_cached_value
-                self._expiration_prefetch_strategy.prefetch(lambda: self._refresh_cache(prefetched))
+                strategy.prefetch(lambda: self._refresh_cache(prefetched))
 
-        if local_cached_value.expires_at is not None:
-            # A foreground or concurrent prefetch may have published a newer generation.
+        local_cached_value = self._cached_value
+        if self._is_expired(local_cached_value):
+            self._refresh_cache()
             local_cached_value = self._cached_value
-            if self._hard_expired(local_cached_value):
-                raise CacheException(error_message="Cached credential has expired")
+        if local_cached_value is None or self._is_expired(local_cached_value):
+            raise CacheException("ExpiredCredential", "No valid credential available at delivery")
+        self._ensure_open()
         return local_cached_value.value
 
-    def _hard_expired(self, result: RefreshResult[T]) -> bool:
-        return result.expires_at is not None and self._reached_credential_deadline(result.expires_at)
+    def _is_expired(self, result: Optional[RefreshResult[T]]) -> bool:
+        return result is not None and result.expires_at is not None and self._reached_deadline(result.expires_at)
 
-    def _reached_credential_deadline(self, deadline: datetime) -> bool:
+    def _reached_deadline(self, deadline: datetime) -> bool:
         now = self._clock()
         clock_is_naive = now.utcoffset() is None
         if clock_is_naive != (deadline.utcoffset() is None):
@@ -140,11 +180,7 @@ class CachedResultSupplier(Generic[T]):
         if refresh_result is None:
             return True
         stale_time = refresh_result.stale_time
-        if refresh_result.expires_at is not None:
-            return self._hard_expired(refresh_result) or (
-                stale_time is not None and self._reached_credential_deadline(stale_time)
-            )
-        return stale_time is not None and self._clock() > stale_time
+        return self._is_expired(refresh_result) or (stale_time is not None and self._reached_deadline(stale_time))
 
     def _should_initiate_cache_prefetch(self, refresh_result: Optional[RefreshResult[T]]) -> bool:
         """
@@ -156,50 +192,105 @@ class CachedResultSupplier(Generic[T]):
         Returns:
             True if prefetching should be initiated, otherwise False.
         """
-        if refresh_result is None:
+        if refresh_result is None or refresh_result is self._prefetch_handled_value:
             return False
         prefetch_time = refresh_result.prefetch_time
-        if refresh_result.expires_at is not None:
-            return prefetch_time is not None and self._reached_credential_deadline(prefetch_time)
-        return prefetch_time is not None and self._clock() > prefetch_time
+        return prefetch_time is not None and self._reached_deadline(prefetch_time)
 
     def _refresh_cache(self, prefetched: Optional[RefreshResult[T]] = None) -> None:
         """Refresh cache."""
+        if not self._share_refresh:
+            return self._refresh_locked(prefetched)
+        with self._state_lock:
+            self._ensure_open()
+            flight = self._flight
+            leader = flight is None
+            if flight is None:
+                flight = self._flight = Future()
+                self._flight_owner = threading.get_ident()
+            elif self._flight_owner == threading.get_ident():
+                raise ConcurrentOperationException(
+                    "RecursiveRefresh", "Credential refresh re-entered the same provider"
+                )
+        if not leader:
+            timeout = self._shared_refresh_wait.total_seconds() if self._shared_refresh_wait is not None else None
+            if wait([flight], timeout=timeout).done:
+                flight.result()
+            else:
+                self._ensure_open()
+                self._handle_fetch_failure(
+                    ConcurrentOperationException("RefreshTimeout", "Credential refresh timed out")
+                )
+            return
+        try:
+            self._refresh_locked(prefetched)
+        except BaseException as exc:
+            with self._state_lock:
+                if not flight.done():
+                    flight.set_exception(exc)
+                self._flight = None
+                self._flight_owner = None
+            raise
+        else:
+            with self._state_lock:
+                if not flight.done():
+                    flight.set_result(None)
+                self._flight = None
+                self._flight_owner = None
+
+    def _refresh_locked(self, prefetched: Optional[RefreshResult[T]]) -> None:
+        self._ensure_open()
         lock_acquired = False
+        observed = self._cached_value
         try:
             # Try to acquire the lock, waiting up to specified time
             lock_acquired = self._refresh_lock.acquire(timeout=BLOCKING_REFRESH_MAX_WAIT.total_seconds())
             if not lock_acquired:
-                logger.error("Timed out acquiring the cache refresh lock")
-                current = self._cached_value
-                if (
-                    current is not None
-                    and current.expires_at is not None
-                    and self._cache_is_stale(current)
-                    and self._stale_value_behavior == StaleValueBehavior.STRICT
-                ):
-                    raise ConcurrentOperationException()
+                self._handle_fetch_failure(
+                    ConcurrentOperationException("RefreshTimeout", "Credential refresh timed out")
+                )
                 return
 
             # Double-check if refresh is still needed
-            if prefetched is not None:
-                if self._cached_value is not prefetched:
-                    return
-            elif not self._cache_is_stale(self._cached_value):
+            if prefetched is not None and self._cached_value is not prefetched:
+                return
+            if self._cached_value is not None and self._cached_value is not observed and not self._is_expired(
+                self._cached_value
+            ):
+                return
+            if not self._cache_is_stale(self._cached_value) and not (
+                prefetched is not None and self._should_initiate_cache_prefetch(self._cached_value)
+            ):
                 return
 
             # Execute the actual refresh logic
             try:
+                self._ensure_open()
                 refreshed_value = self._value_supplier()
+                self._ensure_open()
                 # Apply jitter
                 self._handle_fetched_success(refreshed_value)
             except _CacheDeadlineError:
                 raise
             except Exception as e:
-                if prefetched is not None and not self._cache_is_stale(self._cached_value):
-                    logger.warning("Credential prefetch failed (%s); keeping the current credential", type(e).__name__)
-                else:
-                    self._handle_fetch_failure(e)
+                self._ensure_open()
+                if prefetched is not None:
+                    with self._state_lock:
+                        self._ensure_open()
+                        self._prefetch_handled_value = self._cached_value
+                    synchronous = isinstance(self._expiration_prefetch_strategy, OneCallerBlocksPrefetchStrategy)
+                    if (
+                        prefetched.expires_at is not None
+                        and (prefetched._proportional_refresh or synchronous)
+                        and not self._cache_is_stale(self._cached_value)
+                    ):
+                        logger.info(
+                            "Credential prefetch failed, using the current value",
+                            extra={"event": "credential_refresh_fallback"},
+                        )
+                        return
+                # Handle refresh failure
+                self._handle_fetch_failure(e)
         finally:
             if lock_acquired:
                 self._refresh_lock.release()
@@ -211,24 +302,35 @@ class CachedResultSupplier(Generic[T]):
         Args:
             refreshed_value: The newly fetched value.
         """
-        if refreshed_value.expires_at is not None:
-            if self._hard_expired(refreshed_value):
-                raise CacheException(error_message="Received an expired credential")
-            self._cached_value = refreshed_value
+        if refreshed_value is None or self._is_expired(refreshed_value):
+            raise CacheException("ExpiredCredential", "Supplier returned an expired credential")
+        if refreshed_value._proportional_refresh:
+            self._publish(refreshed_value)
             return
-
-        # Apply jitter to stale_time and prefetch_time
         stale_time = refreshed_value.stale_time
         prefetch_time = refreshed_value.prefetch_time
 
+        expires_at = refreshed_value.expires_at
         if stale_time is not None:
-            stale_time = self._jitter_time(stale_time)
-
+            if expires_at is not None:
+                stale_time = min(stale_time, expires_at)
+            stale_time = self._jitter_time(stale_time, lower_bound=prefetch_time)
+        else:
+            stale_time = expires_at
         if prefetch_time is not None:
             prefetch_time = self._jitter_time(prefetch_time)
+        if prefetch_time is not None and stale_time is not None:
+            prefetch_time = min(prefetch_time, stale_time)
 
         # Update cached value
-        self._cached_value = RefreshResult(refreshed_value.value, stale_time, prefetch_time)
+        self._publish(RefreshResult(refreshed_value.value, stale_time, prefetch_time, expires_at))
+
+    def _publish(self, result: RefreshResult[T]) -> None:
+        with self._state_lock:
+            self._ensure_open()
+            self._cached_value = result
+            self._prefetch_handled_value = None
+        logger.info("Credential cache refreshed", extra={"event": "credential_refresh_succeeded"})
 
     def _handle_fetch_failure(self, exception: Exception) -> None:
         """
@@ -238,14 +340,26 @@ class CachedResultSupplier(Generic[T]):
             exception: The exception that occurred.
 
         Raises:
-            CacheException: If stale value behavior is STRICT.
+            CacheException: If a required refresh fails and no fallback is allowed.
         """
-        if self._stale_value_behavior == StaleValueBehavior.STRICT:
+        current = self._cached_value
+        expired = self._is_expired(current)
+        if (
+            self._stale_value_behavior == StaleValueBehavior.STRICT
+            or current is None
+            or expired
+            or (self._stale_value_behavior == StaleValueBehavior.LENIENT and current.expires_at is None)
+        ):
+            logger.warning("Failed to refresh cache", extra={"event": "credential_refresh_failed"})
+            if isinstance(exception, _DeviceAuthorizationInteractionRequired):
+                raise exception
+            if expired:
+                raise CacheException("ExpiredCredential", "Cached credential has expired", cause=exception)
             raise CacheException(cause=exception)
-        else:
-            logger.info("Failed to refresh cache, using the old value")
 
-    def _jitter_time(self, time: datetime) -> datetime:
+        logger.info("Failed to refresh cache, using the old value", extra={"event": "credential_refresh_fallback"})
+
+    def _jitter_time(self, time: datetime, *, lower_bound: Optional[datetime] = None) -> datetime:
         """
         Apply jitter to specified time.
 
@@ -253,11 +367,14 @@ class CachedResultSupplier(Generic[T]):
             time: Original time.
 
         Returns:
-            Time with added jitter.
+            Time advanced by jitter.
         """
-        jitter_seconds = JITTER_RANGE.total_seconds()
+        jitter_seconds = min(JITTER_RANGE.total_seconds(), max(0, (time - self._clock()).total_seconds()) / 10)
+        if lower_bound is not None:
+            # Leave a prefetch window even when the two requested thresholds are close.
+            jitter_seconds = min(jitter_seconds, (time - lower_bound).total_seconds() / 2)
         if jitter_seconds <= 0:
             return time
 
         jitter_amount = abs(random.random() * jitter_seconds)
-        return time + JITTER_START + timedelta(seconds=jitter_amount)
+        return time - timedelta(seconds=jitter_amount)

@@ -4,9 +4,13 @@ Unit tests for IDaaS Python SDK credential classes
 
 import time
 
+import pytest
+
 from cloud_idaas.core import (
+    CredentialException,
     IDaaSCredential,
     IDaaSTokenResponse,
+    OAuth2Constants,
 )
 
 
@@ -23,6 +27,50 @@ class TestIDaaSCredential:
 class TestIDaaSTokenResponse:
     """Test cases for IDaaSTokenResponse"""
 
+    def test_missing_expiry_round_trips_but_explicit_null_is_invalid(self):
+        token = IDaaSTokenResponse.from_dict({"expires_in": 60})
+        assert token.will_soon_expire()
+        assert "expires_at" not in token.to_dict()
+        assert IDaaSTokenResponse.from_dict(token.to_dict()).will_soon_expire()
+        with pytest.raises(CredentialException, match="expires_at"):
+            IDaaSTokenResponse.from_dict({"expires_at": None})
+
+    def test_delivery_uses_actual_request_start_and_rechecks_hard_expiry(self, monkeypatch):
+        now = 1000
+        monkeypatch.setattr(time, "time", lambda: now)
+        body = {"access_token": "example", "expires_in": 60, "token_type": "Bearer"}
+        token = IDaaSTokenResponse.from_dict(body).validate(now)
+        assert token.validate_at_delivery(900).expires_at == 1060
+        with pytest.raises(CredentialException, match="expired"):
+            IDaaSTokenResponse.from_dict(body).validate_at_delivery(900)
+        now = 1060
+        with pytest.raises(CredentialException, match="expired"):
+            token.validate_at_delivery(now)
+
+    @pytest.mark.parametrize("upstream,expected", [(None, 1060), (1050.75, 1050), (1040, 1040)])
+    def test_wire_deadline_uses_whole_seconds_without_extending_the_token(self, monkeypatch, upstream, expected):
+        now = 1000.25
+        monkeypatch.setattr(time, "time", lambda: now)
+        body = {"access_token": "example", "expires_in": 60, "token_type": "Bearer"}
+        if upstream is not None:
+            body["expires_at"] = upstream
+        token = IDaaSTokenResponse.from_dict(body).validate(now)
+        wire = token.to_dict()
+        assert type(wire["expires_at"]) is int and wire["expires_at"] == expected
+        assert token.expires_at == (upstream if upstream is not None else 1060.25)
+        assert IDaaSTokenResponse.from_dict(wire).validate(now).expires_at <= token.expires_at
+
+    @pytest.mark.parametrize("issued_type", ["urn:example:other", None, 42])
+    def test_exchange_requires_the_supported_issued_type(self, issued_type):
+        response = IDaaSTokenResponse.from_dict(
+            {"access_token": "example", "expires_in": 60, "token_type": "Bearer", "scope": "api|read"}
+        )
+        response.issued_token_type = issued_type
+        with pytest.raises(CredentialException, match="issued_token_type"):
+            response.validate(time.time(), exchange=True)
+        response.issued_token_type = OAuth2Constants.ACCESS_TOKEN_TYPE_VALUE
+        assert response.validate(time.time(), exchange=True) is response
+
     def test_init_default(self):
         """Test default initialization"""
         token = IDaaSTokenResponse()
@@ -31,7 +79,7 @@ class TestIDaaSTokenResponse:
         assert token._refresh_token is None
         assert token._token_type is None
         assert token._expires_in == 0
-        assert token._expires_at == 0
+        assert token._expires_at is None
 
     def test_access_token_property(self):
         """Test access_token property getter and setter"""
@@ -84,7 +132,7 @@ class TestIDaaSTokenResponse:
     def test_expires_at_property(self):
         """Test expires_at property getter and setter"""
         token = IDaaSTokenResponse()
-        assert token.expires_at == 0
+        assert token.expires_at is None
 
         token.expires_at = 1234567890
         assert token.expires_at == 1234567890
@@ -167,7 +215,7 @@ class TestIDaaSTokenResponse:
         assert token.id_token is None
         assert token.refresh_token is None
         assert token.expires_in == 0
-        assert token.expires_at == 0
+        assert token.expires_at is None
 
     def test_round_trip_dict_conversion(self):
         """Test round-trip conversion to/from dict"""
@@ -201,19 +249,17 @@ class TestIDaaSTokenResponse:
 
         repr_str = repr(token)
         assert "IDaaSTokenResponse" in repr_str
-        assert "test_access_token" in repr_str
-        assert "test_id_token" in repr_str
-        assert "test_refresh_token" in repr_str
-        assert "Bearer" in repr_str
-        assert "3600" in repr_str
-        assert "1234567890" in repr_str
+        assert "test_access_token" not in repr_str
+        assert "test_id_token" not in repr_str
+        assert "test_refresh_token" not in repr_str
+        assert "<redacted>" in repr_str
+        assert repr_str == "IDaaSTokenResponse(<redacted>)"
 
     def test_repr_empty(self):
         """Test __repr__ method with empty token"""
         token = IDaaSTokenResponse()
         repr_str = repr(token)
-        assert "IDaaSTokenResponse" in repr_str
-        assert "None" in repr_str
+        assert repr_str == "IDaaSTokenResponse(<redacted>)"
 
     def test_eq_equal(self):
         """Test __eq__ method with equal tokens"""

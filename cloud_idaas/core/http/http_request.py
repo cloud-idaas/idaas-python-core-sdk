@@ -20,6 +20,8 @@ class HttpRequest:
         self._body: Optional[str] = None
         self._form_body: Optional[dict[str, list[str]]] = None
         self._content_type: Optional[ContentType] = None
+        # Optional wall-time budget for the transport, in seconds.
+        self.timeout_seconds: Optional[float] = None
 
     @property
     def method(self) -> Optional[HttpMethod]:
@@ -70,16 +72,11 @@ class HttpRequest:
         self._content_type = value
 
     def __repr__(self) -> str:
-        """
-        Return a string representation of the HTTP request.
-
-        Returns:
-            String representation of the request.
-        """
+        """Return the method and content type with request data redacted."""
         return (
-            f"HttpRequest(method={self._method}, url={self._url!r}, "
-            f"headers={self._headers}, body={self._body!r}, "
-            f"form_body={self._form_body}, content_type={self._content_type})"
+            f"HttpRequest(method={self._method}, url=<redacted>, "
+            "headers=<redacted>, body=<redacted>, "
+            f"form_body=<redacted>, content_type={self._content_type})"
         )
 
     def __eq__(self, other) -> bool:
@@ -225,16 +222,11 @@ class Builder:
         return self
 
     def __repr__(self) -> str:
-        """
-        Return a string representation of the builder.
-
-        Returns:
-            String representation of the builder.
-        """
+        """Return the method and content type with request data redacted."""
         return (
-            f"Builder(method={self._method}, url={self._url!r}, "
-            f"headers={self._headers}, body={self._body!r}, "
-            f"form_body={self._form_body}, content_type={self._content_type})"
+            f"Builder(method={self._method}, url=<redacted>, "
+            "headers=<redacted>, body=<redacted>, "
+            f"form_body=<redacted>, content_type={self._content_type})"
         )
 
     def __eq__(self, other) -> bool:

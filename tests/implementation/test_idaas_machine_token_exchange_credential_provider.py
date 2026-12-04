@@ -2,7 +2,7 @@
 Unit tests for IDaaSMachineTokenExchangeCredentialProvider
 """
 
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -72,7 +72,15 @@ class TestIDaaSMachineTokenExchangeCredentialProvider:
     @patch("cloud_idaas.core.implementation.idaas_machine_token_exchange_credential_provider.OAuth2TokenUtil")
     def test_get_credential_with_client_secret_basic(self, mock_oauth2_util):
         """Test get_credential with CLIENT_SECRET_BASIC authn method."""
-        mock_response = Mock(spec=IDaaSTokenResponse)
+        mock_response = IDaaSTokenResponse.from_dict(
+            {
+                "access_token": "exchanged",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "scope": "api|read",
+                "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+            }
+        )
         mock_oauth2_util.token_exchange_with_client_secret_basic.return_value = mock_response
 
         provider = IDaaSMachineTokenExchangeCredentialProvider(
@@ -94,7 +102,15 @@ class TestIDaaSMachineTokenExchangeCredentialProvider:
     @patch("cloud_idaas.core.implementation.idaas_machine_token_exchange_credential_provider.OAuth2TokenUtil")
     def test_get_credential_with_client_secret_post(self, mock_oauth2_util):
         """Test get_credential with CLIENT_SECRET_POST authn method."""
-        mock_response = Mock(spec=IDaaSTokenResponse)
+        mock_response = IDaaSTokenResponse.from_dict(
+            {
+                "access_token": "exchanged",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "scope": "api|read",
+                "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+            }
+        )
         mock_oauth2_util.token_exchange_with_client_secret_post.return_value = mock_response
 
         provider = IDaaSMachineTokenExchangeCredentialProvider(

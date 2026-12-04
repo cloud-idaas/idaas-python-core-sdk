@@ -6,6 +6,8 @@ This module contains domain objects used in the SDK.
 
 from typing import Optional
 
+from cloud_idaas.core.util._safe_text import safe_text
+
 
 class ErrResponse:
     """
@@ -81,9 +83,8 @@ class ErrResponse:
             String representation of the error response.
         """
         return (
-            f"ErrResponse(error={self.error!r}, "
-            f"error_description={self.error_description!r}, "
-            f"request_id={self.request_id!r})"
+            f"ErrResponse(error={safe_text(self.error)!r}, error_description={safe_text(self.error_description)!r}, "
+            f"request_id={safe_text(self.request_id)!r})"
         )
 
     def __eq__(self, other) -> bool:
@@ -172,7 +173,7 @@ class DeviceCodeResponse:
         Returns:
             A dictionary representation of the device code response.
         """
-        result = {}
+        result: dict[str, object] = {}
         if self.device_code:
             result["device_code"] = self.device_code
         if self.user_code:
@@ -218,9 +219,8 @@ class DeviceCodeResponse:
             String representation of the device code response.
         """
         return (
-            f"DeviceCodeResponse(device_code={self.device_code!r}, "
-            f"user_code={self.user_code!r}, verification_uri={self.verification_uri!r}, "
-            f"verification_uri_complete={self.verification_uri_complete!r}, "
+            "DeviceCodeResponse(device_code=<redacted>, user_code=<redacted>, "
+            "verification_uri=<redacted>, verification_uri_complete=<redacted>, "
             f"expires_in={self.expires_in}, expires_at={self.expires_at}, "
             f"interval={self.interval})"
         )

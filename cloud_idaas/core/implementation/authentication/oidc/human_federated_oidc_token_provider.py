@@ -1,0 +1,422 @@
+"""Device authorization sessions usable as sources for OIDC client authentication."""
+
+import logging
+import math
+import sys
+import threading
+import time
+import uuid
+from asyncio import CancelledError
+from concurrent.futures import CancelledError as FutureCancelledError
+from copy import copy
+from datetime import datetime, timezone
+from typing import Callable, Optional
+from urllib.parse import urlsplit
+
+from cloud_idaas.core.cache import RefreshResult, StaleValueBehavior
+from cloud_idaas.core.credential import IDaaSTokenResponse
+from cloud_idaas.core.exceptions import (
+    ClientException,
+    ConfigException,
+    CredentialException,
+    HttpException,
+    ServerException,
+    _DeviceAuthorizationInteractionRequired,
+)
+from cloud_idaas.core.http._deadline_request import cancel_requests_on
+from cloud_idaas.core.http._diagnostics import copy_http_error
+from cloud_idaas.core.http.default_http_client import HttpClientFactory
+from cloud_idaas.core.http.oauth2_token_util import OAuth2TokenUtil
+from cloud_idaas.core.implementation.abstract_refreshed_credential_provider import AbstractRefreshedCredentialProvider
+from cloud_idaas.core.implementation.authentication.oidc._human_session_cache import HumanSessionCache, SessionSnapshot
+from cloud_idaas.core.provider import IDaaSCredentialProvider
+from cloud_idaas.core.util._safe_text import safe_text
+
+logger = logging.getLogger(__name__)
+
+
+_FEDERATION_DENIALS = {
+    "access_denied",
+    "insufficient_scope",
+    "invalid_client",
+    "invalid_application_federated_credential_name",
+    "invalid_client_assertion",
+    "invalid_client_assertion_type",
+    "invalid_client_credential",
+    "invalid_federated_credential_provider",
+    "invalid_grant",
+    "invalid_scope",
+    "invalid_target",
+    "invalid_token",
+    "operation_denied_by_license",
+    "unauthorized_client",
+}
+
+
+def _denies_federation(error: ClientException) -> bool:
+    status = error.status_code
+    if status in (401, 403):
+        return True
+    if status in (None, 404) and error.error_code in {"application_federated_credential_not_found", "scope_not_found"}:
+        return True
+    return (status is None or status == 400) and error.error_code in _FEDERATION_DENIALS
+
+
+def _require_terminal() -> None:
+    if sys.stdout is None or not sys.stdout.isatty():
+        raise _DeviceAuthorizationInteractionRequired()
+
+
+def _display(verification_uri: str, user_code: str) -> None:
+    _require_terminal()
+    print(f"Open {verification_uri} in your browser and enter code {user_code}", flush=True)
+
+
+def _device_error_code(error: ClientException) -> Optional[str]:
+    if error.status_code not in (None, 400):
+        return None
+    return str(error.error_code) if error.error_code is not None else None
+
+
+class HumanFederatedOidcTokenProvider(AbstractRefreshedCredentialProvider[IDaaSTokenResponse], IDaaSCredentialProvider):
+    """Own a device-flow session; construction performs no network or cache I/O.
+
+    The prompt callback receives only a verification URI and user code. Close the
+    provider to stop polling and background refresh. Persisted sessions are reused
+    only on platforms where private POSIX file ownership and modes can be checked.
+    """
+
+    def __init__(
+        self,
+        client_id: str,
+        token_endpoint: str,
+        device_authorization_endpoint: str,
+        *,
+        idaas_instance_id: str = "",
+        cache_path: Optional[str] = None,
+        user_code_handler: Optional[Callable[[str, str], None]] = None,
+        failure_mode: str = "LENIENT",
+    ):
+        if not isinstance(client_id, str) or not client_id.strip():
+            raise ConfigException("HumanAuthenticateClientIdNotFound", "Human client ID is required")
+        OAuth2TokenUtil.validate_token_endpoint(token_endpoint)
+        OAuth2TokenUtil.validate_token_endpoint(device_authorization_endpoint)
+        if user_code_handler is not None and not callable(user_code_handler):
+            raise ConfigException("InvalidConfiguration", "Device prompt must be callable")
+        if failure_mode not in ("STRICT", "LENIENT"):
+            raise ConfigException("InvalidFailureMode", "Failure policy must be STRICT or LENIENT")
+        self._client_id = client_id
+        self._idaas_instance_id = idaas_instance_id
+        self._token_endpoint = token_endpoint
+        self._device_authorization_endpoint = device_authorization_endpoint
+        self._stopped = threading.Event()
+        self._http_context = HttpClientFactory._capture_context(require_verified_tls=True)
+        self._prompt_lock = threading.Lock()
+        self._prompt = _display if user_code_handler is None else user_code_handler
+        self._last_token: Optional[IDaaSTokenResponse] = None
+        self._persisted_session: Optional[SessionSnapshot] = None
+        self._session_id: Optional[str] = None
+        self._rejected_refresh: Optional[str] = None
+        self._loaded = False
+        self._session = HumanSessionCache(
+            {
+                "instanceId": idaas_instance_id,
+                "clientId": client_id,
+                "tokenEndpoint": token_endpoint,
+                "deviceAuthorizationEndpoint": device_authorization_endpoint,
+                "scope": "openid offline_access",
+            },
+            cache_path,
+            cancelled=self._stopped,
+        )
+        super().__init__(stale_value_behavior=StaleValueBehavior(failure_mode), share_refresh=True)
+
+    @property
+    def client_id(self) -> str:
+        return self._client_id
+
+    @property
+    def idaas_instance_id(self) -> str:
+        return self._idaas_instance_id
+
+    @property
+    def token_endpoint(self) -> str:
+        return self._token_endpoint
+
+    @property
+    def device_authorization_endpoint(self) -> str:
+        return self._device_authorization_endpoint
+
+    def get_credential(self) -> IDaaSTokenResponse:
+        """Return an independent, unexpired session snapshot; reject after close."""
+        self._ensure_open()
+        token = self._cached_result_supplier.get()
+        self._ensure_open()
+        if token.expires_at is None or token.expires_at <= time.time():
+            raise CredentialException("ExpiredHumanCredential", "Human session has expired")
+        return copy(token)
+
+    def close(self) -> None:
+        """Stop polling and refresh; idempotent and safe during device authorization."""
+        self._stopped.set()
+        super().close()
+
+    def _ensure_open(self) -> None:
+        if self._stopped.is_set():
+            raise CredentialException("CredentialProviderClosed", "Human credential provider is closed")
+
+    def _refresh_credential(self) -> RefreshResult[IDaaSTokenResponse]:
+        self._ensure_open()
+        with cancel_requests_on(self._stopped), HttpClientFactory._use_context(self._http_context):
+            token = self._acquire()
+        self._ensure_open()
+        self._last_token = copy(token)
+        expiry = token.expires_at
+        if expiry is None:
+            raise CredentialException("InvalidTokenResponse", "Human session has no expiration")
+        lifetime = token.expires_in
+        return RefreshResult(
+            token,
+            datetime.fromtimestamp(expiry - lifetime / 5, timezone.utc),
+            datetime.fromtimestamp(expiry - lifetime / 3, timezone.utc),
+            datetime.fromtimestamp(expiry, timezone.utc),
+        )
+
+    def _acquire(self) -> IDaaSTokenResponse:
+        from_disk = not self._loaded
+        if from_disk:
+            snapshot = self._session.read()
+            if snapshot:
+                self._last_token, self._session_id = snapshot
+                self._persisted_session = snapshot
+            self._loaded = True
+            if self._last_token and self._is_fresh(self._last_token):
+                return self._last_token
+        previous = self._last_token
+        if previous and previous.refresh_token:
+            if self._rejected_refresh != previous.refresh_token:
+                try:
+                    return self._refresh_session(previous, from_disk=from_disk)
+                except ClientException as error:
+                    if _device_error_code(error) != "invalid_grant":
+                        raise
+                    self._rejected_refresh = previous.refresh_token
+            latest = self._recover_rotation(previous)
+            if latest:
+                return latest
+        token = self._authorize()
+        self._ensure_open()
+        self._rejected_refresh = None
+        self._session_id = uuid.uuid4().hex
+        if self._session.write(token, self._session_id):
+            self._persisted_session = (token, self._session_id)
+        return token
+
+    def _recover_rotation(self, previous: IDaaSTokenResponse) -> Optional[IDaaSTokenResponse]:
+        snapshot = self._session.read()
+        if not snapshot or snapshot[1] != self._session_id:
+            return None
+        latest = snapshot[0]
+        if not latest.refresh_token or latest.refresh_token == previous.refresh_token:
+            return None
+        if self._persisted_session and snapshot[1] == self._persisted_session[1]:
+            if latest.refresh_token == self._persisted_session[0].refresh_token:
+                return None
+        self._persisted_session = snapshot
+        if self._is_fresh(latest):
+            return latest
+        self._last_token = latest
+        try:
+            return self._refresh_session(latest, from_disk=True)
+        except ClientException as error:
+            if _device_error_code(error) != "invalid_grant":
+                raise
+            self._rejected_refresh = latest.refresh_token
+            return None
+
+    def _refresh_session(self, previous: IDaaSTokenResponse, *, from_disk: bool) -> IDaaSTokenResponse:
+        if not previous.refresh_token:
+            raise CredentialException("InvalidTokenResponse", "Missing session refresh token")
+        try:
+            token = OAuth2TokenUtil.refresh_token(self.client_id, previous.refresh_token, self.token_endpoint)
+        except (ServerException, ClientException, HttpException) as error:
+            if from_disk and self._can_use_disk_fallback(previous, error):
+                logger.info("Using valid persisted human session after a transient refresh failure")
+                return previous
+            raise
+        self._validate_token(token)
+        if token.refresh_token is None:
+            token.refresh_token = previous.refresh_token
+        self._ensure_open()
+        self._rejected_refresh = None
+        # A missed write leaves the disk generation behind the in-memory refresh token.
+        assert self._session_id is not None  # Assigned by device login or cache restoration.
+        if self._session.write(
+            token, self._session_id, self._persisted_session, only_if_missing=self._persisted_session is None
+        ):
+            self._persisted_session = (token, self._session_id)
+        return token
+
+    def _can_use_disk_fallback(self, token: IDaaSTokenResponse, error: Exception) -> bool:
+        if self._stale_value_behavior != StaleValueBehavior.LENIENT:
+            return False
+        if token.expires_at is None or time.time() >= token.expires_at:
+            return False
+        if isinstance(error, (ClientException, ServerException)) and error.status_code is not None:
+            status = error.status_code
+            return status in (408, 429) or 500 <= status < 600
+        if isinstance(error, ClientException):
+            return error.error_code == "ConnectTimeOut"
+        return isinstance(error, (ServerException, HttpException))
+
+    @staticmethod
+    def _is_fresh(token: IDaaSTokenResponse) -> bool:
+        refresh_window = token.expires_in / 3 if token.refresh_token else 0
+        return token.expires_at is not None and token.expires_at > time.time() + refresh_window
+
+    def _authorize(self) -> IDaaSTokenResponse:
+        if self._prompt is _display:
+            _require_terminal()
+        started = time.monotonic()
+        deadline = started + 180
+        try:
+            device = OAuth2TokenUtil.get_device_code(
+                self.client_id,
+                "openid offline_access",
+                self.device_authorization_endpoint,
+                timeout_seconds=self._remaining(deadline),
+            )
+        except Exception:
+            self._remaining(deadline)
+            raise
+        self._remaining(deadline)
+        interval, duration, verification_uri, user_code = self._validate_device(device)
+        assert device.device_code is not None  # Validated before prompting.
+        deadline = min(deadline, started + duration)
+        if device.expires_at is not None:
+            deadline = min(deadline, time.monotonic() + device.expires_at - time.time())
+        self._remaining(deadline)
+        self._show_prompt(verification_uri, user_code, deadline)
+        while True:
+            self._wait(interval, deadline)
+            try:
+                token = OAuth2TokenUtil.get_token_by_device_code(
+                    self.client_id,
+                    device.device_code,
+                    self.token_endpoint,
+                    raise_polling_errors=True,
+                    timeout_seconds=self._remaining(deadline),
+                )
+            except ClientException as error:
+                self._remaining(deadline)
+                code = _device_error_code(error)
+                if code == "slow_down":
+                    interval += 5
+                elif code != "authorization_pending":
+                    raise
+                continue
+            except Exception:
+                self._remaining(deadline)
+                raise
+            self._remaining(deadline)
+            if token is None:
+                raise CredentialException("InvalidTokenResponse", "Device token response is empty")
+            self._validate_token(token)
+            return token
+
+    @staticmethod
+    def _validate_token(token: IDaaSTokenResponse) -> None:
+        if not isinstance(token, IDaaSTokenResponse):
+            raise CredentialException("InvalidTokenResponse", "Invalid human token response")
+        for field in ("refresh_token", "id_token"):
+            value = getattr(token, field)
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise CredentialException("InvalidTokenResponse", "Invalid human token response")
+
+    def _show_prompt(self, uri: str, code: str, deadline: float) -> None:
+        if not self._prompt_lock.acquire(blocking=False):
+            raise CredentialException("DeviceAuthorizationPromptBusy", "Previous device prompt is still active")
+        done = threading.Event()
+        errors: list[BaseException] = []
+
+        def display():
+            try:
+                self._remaining(deadline)
+                self._prompt(uri, code)
+            except (ClientException, ServerException) as error:
+                errors.append(copy_http_error(error, (uri, code)))
+            except (KeyboardInterrupt, CancelledError, FutureCancelledError, GeneratorExit) as interrupt:
+                errors.append(type(interrupt)())
+            except SystemExit as exit_error:
+                errors.append(SystemExit(exit_error.code if type(exit_error.code) is int else None))
+            except BaseException as error:
+                description = error.args[0] if len(error.args) == 1 else getattr(error, "strerror", None)
+                message = safe_text(description, (uri, code)) or "Device prompt failed"
+                errors.append(CredentialException("DeviceAuthorizationPromptFailed", message))
+            finally:
+                self._prompt_lock.release()
+                done.set()
+
+        worker = threading.Thread(target=display, name="idaas-device-prompt", daemon=True)
+        try:
+            worker.start()
+        except RuntimeError:
+            self._prompt_lock.release()
+            raise
+        while not done.wait(min(0.05, self._remaining(deadline))):
+            pass
+        self._remaining(deadline)
+        if errors:
+            raise errors[0]
+
+    def _remaining(self, deadline: float) -> float:
+        self._ensure_open()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise CredentialException("DeviceAuthorizationTimeout", "Device authorization expired")
+        return remaining
+
+    def _wait(self, interval: float, deadline: float) -> None:
+        remaining = self._remaining(deadline)
+        if self._stopped.wait(min(interval, remaining)):
+            self._ensure_open()
+
+    @staticmethod
+    def _validate_device(device) -> tuple[float, float, str, str]:
+        verification = device.verification_uri_complete or device.verification_uri
+        fields = [device.device_code, verification]
+        if device.user_code is not None or not device.verification_uri_complete:
+            fields.append(device.user_code)
+        for value in fields:
+            if not isinstance(value, str) or not value or any(ord(c) < 32 or ord(c) == 127 for c in value):
+                raise CredentialException("InvalidDeviceCodeResponse", "Invalid device authorization response")
+        HumanFederatedOidcTokenProvider._validate_verification_uris(
+            device.verification_uri, device.verification_uri_complete
+        )
+        interval = 5 if device.interval is None else device.interval
+        duration = 180 if device.expires_in is None else device.expires_in
+        for value in (interval, duration):
+            if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                raise CredentialException("InvalidDeviceCodeResponse", "Invalid device authorization timing")
+        if device.expires_at is not None:
+            if (
+                type(device.expires_at) not in (int, float)
+                or not math.isfinite(device.expires_at)
+                or device.expires_at <= time.time()
+            ):
+                raise CredentialException("InvalidDeviceCodeResponse", "Device authorization response already expired")
+        return interval, duration, verification, device.user_code or ""
+
+    @staticmethod
+    def _validate_verification_uris(*values: Optional[str]) -> None:
+        for value in values:
+            if value is None:
+                continue
+            try:
+                if not isinstance(value, str) or any(ord(c) < 32 or ord(c) == 127 for c in value):
+                    raise ValueError()
+                uri = urlsplit(value)
+                if uri.scheme != "https" or not uri.hostname or uri.username or uri.password:
+                    raise ValueError()
+            except ValueError:
+                raise CredentialException("InvalidDeviceCodeResponse", "Invalid device verification URI") from None

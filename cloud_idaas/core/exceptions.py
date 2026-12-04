@@ -4,7 +4,11 @@ IDaaS Python SDK - Exceptions
 This module contains all exception classes used in the SDK.
 """
 
-from typing import Optional
+from typing import Optional, Union
+
+from cloud_idaas.core.constants import ErrorCode
+
+_ExceptionCode = Union[str, ErrorCode]
 
 
 class IDaaSException(Exception):
@@ -32,11 +36,14 @@ class _CodeMessageException(IDaaSException):
     """
 
     def __init__(
-        self, error_code: Optional[str] = None, error_message: Optional[str] = None, cause: Optional[Exception] = None
+        self,
+        error_code: Optional[_ExceptionCode] = None,
+        error_message: Optional[str] = None,
+        cause: Optional[Exception] = None,
     ):
         # Handle single string argument case (treated as error_message)
         if error_code is not None and error_message is None and cause is None:
-            error_message = error_code
+            error_message = str(error_code)
             error_code = None
 
         self._error_code = error_code
@@ -45,7 +52,7 @@ class _CodeMessageException(IDaaSException):
         super().__init__(message, cause)
 
     @property
-    def error_code(self) -> Optional[str]:
+    def error_code(self) -> Optional[_ExceptionCode]:
         return self._error_code
 
     @error_code.setter
@@ -67,10 +74,15 @@ class ClientException(_CodeMessageException):
     """
 
     def __init__(
-        self, error_code: Optional[str] = None, error_message: Optional[str] = None, request_id: Optional[str] = None
+        self,
+        error_code: Optional[_ExceptionCode] = None,
+        error_message: Optional[str] = None,
+        request_id: Optional[str] = None,
+        status_code: Optional[int] = None,
     ):
         super().__init__(error_code, error_message)
         self._request_id = request_id
+        self.status_code = status_code
 
     @property
     def request_id(self) -> Optional[str]:
@@ -87,10 +99,15 @@ class ServerException(_CodeMessageException):
     """
 
     def __init__(
-        self, error_code: Optional[str] = None, error_message: Optional[str] = None, request_id: Optional[str] = None
+        self,
+        error_code: Optional[_ExceptionCode] = None,
+        error_message: Optional[str] = None,
+        request_id: Optional[str] = None,
+        status_code: Optional[int] = None,
     ):
         super().__init__(error_code, error_message)
         self._request_id = request_id
+        self.status_code = status_code
 
     @property
     def request_id(self) -> Optional[str]:
@@ -106,10 +123,10 @@ class ConfigException(ClientException):
     Exception thrown when a configuration error occurs.
     """
 
-    def __init__(self, error_code: Optional[str] = None, error_message: Optional[str] = None):
+    def __init__(self, error_code: Optional[_ExceptionCode] = None, error_message: Optional[str] = None):
         # Handle single string argument case (treated as error_message)
         if error_code is not None and error_message is None:
-            error_message = error_code
+            error_message = str(error_code)
             error_code = None
         super().__init__(error_code, error_message)
 
@@ -138,6 +155,18 @@ class CredentialException(_CodeMessageException):
     Exception thrown when a credential operation fails.
     """
 
+    def __init__(
+        self, error_code: Optional[_ExceptionCode] = None, error_message: Optional[str] = None,
+        cause: Optional[Exception] = None, *, request_id: Optional[str] = None,
+    ):
+        super().__init__(error_code, error_message, cause)
+        self.request_id = request_id
+
+
+class _DeviceAuthorizationInteractionRequired(CredentialException):
+    def __init__(self):
+        super().__init__("DeviceAuthorizationInteractionRequired", "Configure a device authorization prompt")
+
 
 class EncodingException(_CodeMessageException):
     """
@@ -165,7 +194,7 @@ class IDaaSUnexpectedException(Exception):
     def __init__(
         self,
         message: Optional[str] = None,
-        error_code: Optional[str] = None,
+        error_code: Optional[_ExceptionCode] = None,
         cause: Optional[Exception] = None,
     ):
         """

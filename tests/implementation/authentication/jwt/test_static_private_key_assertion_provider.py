@@ -9,54 +9,6 @@ from cloud_idaas.core.implementation.authentication.jwt.static_private_key_asser
     StaticPrivateKeyAssertionProvider,
 )
 
-# Test RSA private key in PEM format
-RSA_PRIVATE_KEY = """-----BEGIN PRIVATE KEY-----
-MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDj8x6kVxQsH9D
-Y5kQydFQH9B4Y8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
-Q8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
-Q8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
-Q8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
-Q8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
-Q8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
-Q8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
-Q8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
-Q8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
-Q8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
-Q8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
-Q8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
-wIDAQABAoIBADj8x6kVxQsH9DY5kQydFQH9B4Y8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8
-kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
-Q8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
-Q8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
-Q8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
-Q8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
-Q8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
-Q8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
-Q8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
-Q8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
-Q8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
-Q8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
-Q8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
-Q8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
-Q8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
-Q8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
------END PRIVATE KEY-----"""
-
-
-# EC private key in PEM format
-EC_PRIVATE_KEY = """-----BEGIN PRIVATE KEY-----
-MHcCAQEEIJj8x6kVxQsH9DY5kQydFQH9B4Y8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8
-kQoAoGCCqGSM49AwEHoUQDQgAEj8x6kVxQsH9DY5kQydFQH9B4Y8kQ8kQ8kQ8kQ
-8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
-Q8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
-Q8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
-Q8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
-Q8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
-Q8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
-Q8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
-Q8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8kQ8k
------END PRIVATE KEY-----"""
-
 
 class TestStaticPrivateKeyAssertionProvider:
     """Test cases for StaticPrivateKeyAssertionProvider."""
@@ -77,8 +29,7 @@ class TestStaticPrivateKeyAssertionProvider:
         )
 
         provider = StaticPrivateKeyAssertionProvider(pem.decode())
-        assert provider._private_key_string == pem.decode()
-        assert provider._private_key is not None
+        assert provider._private_key.public_key() == private_key.public_key()
 
     def test_initialization_with_invalid_key_raises_error(self):
         """Test initialization with invalid key raises CredentialException."""
@@ -184,71 +135,25 @@ class TestStaticPrivateKeyAssertionProvider:
 class TestStaticPrivateKeyAssertionProviderAlgorithms:
     """Test cases for different key algorithms and curves."""
 
-    def test_rsa_2048_uses_rs256_algorithm(self):
-        """Test that RSA 2048-bit key uses RS256 algorithm."""
-        from cryptography.hazmat.backends import default_backend
+    @pytest.mark.parametrize("bits", [2048, 3072, 4096])
+    def test_rsa_key_defaults_to_rs256(self, bits):
+        import jwt
         from cryptography.hazmat.primitives import serialization
         from cryptography.hazmat.primitives.asymmetric import rsa
 
-        private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048, backend=default_backend())
+        private_key = rsa.generate_private_key(public_exponent=65537, key_size=bits)
         pem = private_key.private_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PrivateFormat.PKCS8,
-            encryption_algorithm=serialization.NoEncryption(),
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
         )
-
         provider = StaticPrivateKeyAssertionProvider(pem.decode())
-        provider.client_id = "test_client_id"
-        provider.token_endpoint = "https://test.com/token"
+        provider.client_id = "client"
+        provider.token_endpoint = "https://example.test/token"
 
-        assertion = provider.get_client_assertion()
-        assert assertion is not None
-        parts = assertion.split(".")
-        assert len(parts) == 3
-
-    def test_rsa_3072_uses_rs384_algorithm(self):
-        """Test that RSA 3072-bit key uses RS384 algorithm."""
-        from cryptography.hazmat.backends import default_backend
-        from cryptography.hazmat.primitives import serialization
-        from cryptography.hazmat.primitives.asymmetric import rsa
-
-        private_key = rsa.generate_private_key(public_exponent=65537, key_size=3072, backend=default_backend())
-        pem = private_key.private_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PrivateFormat.PKCS8,
-            encryption_algorithm=serialization.NoEncryption(),
+        claims = jwt.decode(
+            provider.get_client_assertion(), private_key.public_key(), algorithms=["RS256"],
+            audience=provider.token_endpoint,
         )
-
-        provider = StaticPrivateKeyAssertionProvider(pem.decode())
-        provider.client_id = "test_client_id"
-        provider.token_endpoint = "https://test.com/token"
-
-        assertion = provider.get_client_assertion()
-        assert assertion is not None
-        parts = assertion.split(".")
-        assert len(parts) == 3
-
-    def test_rsa_4096_uses_rs512_algorithm(self):
-        """Test that RSA 4096-bit key uses RS512 algorithm."""
-        from cryptography.hazmat.backends import default_backend
-        from cryptography.hazmat.primitives import serialization
-        from cryptography.hazmat.primitives.asymmetric import rsa
-
-        private_key = rsa.generate_private_key(public_exponent=65537, key_size=4096, backend=default_backend())
-        pem = private_key.private_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PrivateFormat.PKCS8,
-            encryption_algorithm=serialization.NoEncryption(),
-        )
-
-        provider = StaticPrivateKeyAssertionProvider(pem.decode())
-        provider.client_id = "test_client_id"
-        provider.token_endpoint = "https://test.com/token"
-
-        assertion = provider.get_client_assertion()
-        assert assertion is not None
-        parts = assertion.split(".")
-        assert len(parts) == 3
+        assert claims["iss"] == "client"
 
     def test_ec_secp256r1_uses_es256_algorithm(self):
         """Test that EC secp256r1 curve uses ES256 algorithm."""

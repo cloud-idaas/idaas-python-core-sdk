@@ -35,6 +35,7 @@ class TestDefaultHttpClient(unittest.TestCase):
         mock_response = MagicMock()
         mock_response.status = 200
         mock_response.data = b'{"result": "success"}'
+        mock_response.headers = {"X-Request-Id": "upstream-id"}
         mock_pool_manager.return_value.request.return_value = mock_response
 
         client = DefaultHttpClient()
@@ -44,6 +45,8 @@ class TestDefaultHttpClient(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.body, '{"result": "success"}')
+        self.assertEqual(response.headers, {"X-Request-Id": "upstream-id"})
+        self.assertIsNot(response.headers, mock_response.headers)
 
     @patch("cloud_idaas.core.http.default_http_client.urllib3.PoolManager")
     def test_send_post_request_with_json(self, mock_pool_manager):

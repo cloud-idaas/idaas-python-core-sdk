@@ -1,0 +1,67 @@
+name: Python SDK checks
+
+on:
+  pull_request:
+  push:
+    branches: ['**']
+  workflow_call:
+    inputs:
+      source_sha:
+        description: Validated commit to test and package
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.9', '3.10', '3.11', '3.12', '3.13', '3.14']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install '.[dev]'
+      - run: python -m ruff check .
+      - run: python scripts/check_code_size.py
+      - run: python -m pytest --cov=cloud_idaas.core --cov-branch --cov-fail-under=80
+
+  distributions:
+    needs: tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install '.[dev]'
+      - run: python -m mypy cloud_idaas/core
+      - run: python -m build
+      - run: python -m twine check --strict dist/*
+      - run: python scripts/check_distributions.py dist
+      - name: Install and import the wheel outside the source tree
+        run: |
+          python -m venv "$RUNNER_TEMP/idaas-wheel"
+          "$RUNNER_TEMP/idaas-wheel/bin/python" -m pip install dist/*.whl
+          "$RUNNER_TEMP/idaas-wheel/bin/python" -m pip check
+          "$RUNNER_TEMP/idaas-wheel/bin/python" -I -c "from cloud_idaas.core import IDaaSCredentialProviderFactory, OAuth2TokenUtil"
+          cp tests/typing/exchange.py "$RUNNER_TEMP/exchange.py"
+          cp tests/typing/http_transport.py "$RUNNER_TEMP/http_transport.py"
+          cd "$RUNNER_TEMP"
+          python -m mypy --python-executable "$RUNNER_TEMP/idaas-wheel/bin/python" --disallow-any-expr --disallow-untyped-calls --warn-return-any exchange.py http_transport.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-dists
+          path: dist/*
+          if-no-files-found: error

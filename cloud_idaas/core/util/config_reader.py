@@ -5,6 +5,7 @@ This module provides utilities for reading configuration files.
 """
 
 import os
+from typing import Optional
 
 from cloud_idaas.core.constants import ConfigPathConstants, ErrorCode
 from cloud_idaas.core.exceptions import ConfigException
@@ -34,7 +35,7 @@ class ConfigReader:
         return ConfigPathConstants.DEFAULT_CONFIG_PATH
 
     @staticmethod
-    def get_config_as_string(config_path: str = None) -> str:
+    def get_config_as_string(config_path: Optional[str] = None) -> str:
         """
         Load configuration file content as string.
 

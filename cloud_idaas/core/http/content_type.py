@@ -11,7 +11,7 @@ class _StrEnum(Enum):
     """
 
     def __str__(self) -> str:
-        return self.value
+        return str(self.value)
 
 
 class ContentType(_StrEnum):

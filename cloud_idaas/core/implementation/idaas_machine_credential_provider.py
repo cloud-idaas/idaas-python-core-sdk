@@ -6,25 +6,33 @@ It supports multiple authentication methods including client secret,
 JWT assertion, PKCS7, OIDC, and PCA.
 """
 
-import logging
 import os
-from datetime import datetime, timedelta
+import time
+from contextlib import AbstractContextManager, nullcontext
+from copy import copy
+from datetime import datetime, timezone
 from typing import Callable, Optional
 
+from cloud_idaas.core.cache import cached_result_supplier
 from cloud_idaas.core.cache.refresh_result import RefreshResult
 from cloud_idaas.core.cache.stale_value_behavior import StaleValueBehavior
 from cloud_idaas.core.constants import ErrorCode, TokenAuthnMethod
 from cloud_idaas.core.credential import IDaaSCredential, IDaaSTokenResponse
-from cloud_idaas.core.exceptions import CredentialException
+from cloud_idaas.core.exceptions import ClientException, CredentialException
+from cloud_idaas.core.http._diagnostics import read_credential_source
+from cloud_idaas.core.http.default_http_client import HttpClientFactory
 from cloud_idaas.core.http.oauth2_token_util import OAuth2TokenUtil
 from cloud_idaas.core.implementation.abstract_refreshed_credential_provider import AbstractRefreshedCredentialProvider
+from cloud_idaas.core.implementation.authentication.oidc.human_federated_oidc_token_provider import (
+    HumanFederatedOidcTokenProvider,
+    _denies_federation,
+)
 from cloud_idaas.core.provider.idaas_credential_provider import IDaaSCredentialProvider
 from cloud_idaas.core.provider.jwt_client_assertion_provider import JwtClientAssertionProvider
 from cloud_idaas.core.provider.oidc_token_provider import OidcTokenProvider
 from cloud_idaas.core.provider.pkcs7_attested_document_provider import Pkcs7AttestedDocumentProvider
+from cloud_idaas.core.util._authentication_validation import validate_private_key_assertion
 from cloud_idaas.core.util.string_util import StringUtil
-
-logger = logging.getLogger(__name__)
 
 
 class IDaaSMachineCredentialProvider(AbstractRefreshedCredentialProvider[IDaaSCredential], IDaaSCredentialProvider):
@@ -54,8 +62,8 @@ class IDaaSMachineCredentialProvider(AbstractRefreshedCredentialProvider[IDaaSCr
         oidc_token_provider: Optional[OidcTokenProvider] = None,
         client_x509_certificate: Optional[str] = None,
         x509_cert_chains: Optional[str] = None,
-        async_credential_update_enabled: bool = False,
-        stale_value_behavior: StaleValueBehavior = StaleValueBehavior.STRICT,
+        async_credential_update_enabled: bool = True,
+        stale_value_behavior: StaleValueBehavior = StaleValueBehavior.LENIENT,
         plugin_name: Optional[str] = None,
     ):
         """
@@ -81,10 +89,15 @@ class IDaaSMachineCredentialProvider(AbstractRefreshedCredentialProvider[IDaaSCr
             raise ValueError("clientId is blank")
         if StringUtil.is_blank(scope):
             raise ValueError("scope is blank")
-        if StringUtil.is_blank(token_endpoint):
+        if authn_method != TokenAuthnMethod.PLUGIN and StringUtil.is_blank(token_endpoint):
             raise ValueError("tokenEndpoint is blank")
+        if authn_method != TokenAuthnMethod.PLUGIN:
+            OAuth2TokenUtil.validate_token_endpoint(token_endpoint)
 
-        super().__init__(async_credential_update_enabled, stale_value_behavior)
+        super().__init__(
+            async_credential_update_enabled, stale_value_behavior,
+            shared_refresh_wait=cached_result_supplier.BLOCKING_REFRESH_MAX_WAIT,
+        )
 
         self._authn_method = authn_method
         self._client_id = client_id
@@ -98,6 +111,8 @@ class IDaaSMachineCredentialProvider(AbstractRefreshedCredentialProvider[IDaaSCr
         self._client_x509_certificate = client_x509_certificate
         self._x509_cert_chains = x509_cert_chains
         self._plugin_name = plugin_name
+        self._plugin_context: Callable[[], AbstractContextManager[None]] = nullcontext
+        self._http_context = HttpClientFactory._capture_context()
 
     @property
     def authn_method(self) -> TokenAuthnMethod:
@@ -205,112 +220,112 @@ class IDaaSMachineCredentialProvider(AbstractRefreshedCredentialProvider[IDaaSCr
         self._plugin_name = value
 
     def get_credential(self) -> IDaaSCredential:
-        """
-        Get the credential.
-
-        Returns:
-            The IDaaS credential.
-        """
-        return self.get_cached_result_supplier().get()
+        """Return an independent snapshot of the current credential."""
+        return copy(self.get_cached_result_supplier().get())
 
     def _get_token_from_idaas(self) -> IDaaSTokenResponse:
-        """
-        Get token from IDaaS using the configured authentication method.
-
-        Returns:
-            The token response.
-
-        Raises:
-            ValueError: If required parameters are missing.
-            CredentialException: If authentication fails.
-        """
-        if self._authn_method == TokenAuthnMethod.CLIENT_SECRET_BASIC:
-            if self._client_secret_supplier is None:
-                client_secret = os.getenv("ALIBABA_CLOUD_EIAM_APP_CLIENT_SECRET")
-                if StringUtil.is_blank(client_secret):
-                    raise ValueError("clientSecret is blank")
-                return OAuth2TokenUtil.get_token_with_client_secret_basic(
-                    self._client_id, client_secret, self._token_endpoint, self._scope
-                )
-            return OAuth2TokenUtil.get_token_with_client_secret_basic(
-                self._client_id, self._client_secret_supplier(), self._token_endpoint, self._scope
-            )
-
-        elif self._authn_method == TokenAuthnMethod.CLIENT_SECRET_POST:
-            if self._client_secret_supplier is None:
-                client_secret = os.getenv("ALIBABA_CLOUD_EIAM_APP_CLIENT_SECRET")
-                if StringUtil.is_blank(client_secret):
-                    raise ValueError("clientSecret is blank")
-                return OAuth2TokenUtil.get_token_with_client_secret_post(
-                    self._client_id, client_secret, self._token_endpoint, self._scope
-                )
-            return OAuth2TokenUtil.get_token_with_client_secret_post(
-                self._client_id, self._client_secret_supplier(), self._token_endpoint, self._scope
-            )
-
-        elif self._authn_method in (TokenAuthnMethod.CLIENT_SECRET_JWT, TokenAuthnMethod.PRIVATE_KEY_JWT):
-            if self._client_assertion_provider is None:
-                raise ValueError("clientAssertionProvider is null")
-            return OAuth2TokenUtil.get_token_with_client_assertion(
-                self._client_id,
-                self._client_assertion_provider.get_client_assertion(),
-                self._token_endpoint,
-                self._scope,
-            )
-
-        elif self._authn_method == TokenAuthnMethod.PKCS7:
-            if StringUtil.is_blank(self._application_federated_credential_name):
-                raise ValueError("applicationFederatedCredentialName is blank")
-            if self._attested_document_provider is None:
-                raise ValueError("attestedDocumentProvider is null")
-            pkcs7_attested_document = self._attested_document_provider.get_attested_document()
-            return OAuth2TokenUtil.get_token_with_pkcs7_attested_document(
-                self._client_id,
-                self._application_federated_credential_name,
-                pkcs7_attested_document,
-                self._token_endpoint,
-                self._scope,
-            )
-
-        elif self._authn_method == TokenAuthnMethod.OIDC:
-            if StringUtil.is_blank(self._application_federated_credential_name):
-                raise ValueError("applicationFederatedCredentialName is blank")
-            if self._oidc_token_provider is None:
-                raise ValueError("oidcTokenProvider is null")
-            oidc_token = self._oidc_token_provider.get_oidc_token()
-            return OAuth2TokenUtil.get_token_with_oidc_federated_credential(
-                self._client_id,
-                self._application_federated_credential_name,
-                oidc_token,
-                self._token_endpoint,
-                self._scope,
-            )
-
-        elif self._authn_method == TokenAuthnMethod.PCA:
-            if StringUtil.is_blank(self._application_federated_credential_name):
-                raise ValueError("applicationFederatedCredentialName is blank")
-            if StringUtil.is_blank(self._client_x509_certificate):
-                raise ValueError("clientX509Certificate is blank")
-            if StringUtil.is_blank(self._x509_cert_chains):
-                raise ValueError("x509CertChains is blank")
-            return OAuth2TokenUtil.get_token_with_pca(
-                self._client_id,
-                self._application_federated_credential_name,
-                self._client_x509_certificate,
-                self._x509_cert_chains,
-                self._client_assertion_provider.get_client_assertion(),
-                self._token_endpoint,
-                self._scope,
-            )
-
-        elif self._authn_method == TokenAuthnMethod.PLUGIN:
-            if StringUtil.is_blank(self._plugin_name):
-                raise ValueError("plugin_name is blank")
-            return OAuth2TokenUtil.get_token_with_plugin(self._plugin_name, self._scope)
-
+        handlers = (
+            (TokenAuthnMethod.CLIENT_SECRET_BASIC, self._token_with_secret),
+            (TokenAuthnMethod.CLIENT_SECRET_POST, self._token_with_secret),
+            (TokenAuthnMethod.CLIENT_SECRET_JWT, self._token_with_assertion),
+            (TokenAuthnMethod.PRIVATE_KEY_JWT, self._token_with_assertion),
+            (TokenAuthnMethod.PKCS7, self._token_with_pkcs7),
+            (TokenAuthnMethod.OIDC, self._token_with_oidc),
+            (TokenAuthnMethod.PCA, self._token_with_pca),
+            (TokenAuthnMethod.PLUGIN, self._token_with_plugin),
+        )
+        for method, handler in handlers:
+            if self._authn_method == method:
+                return handler()
         raise CredentialException(
             ErrorCode.UNSUPPORTED_AUTHENTICATION_METHOD, f"Unsupported authentication method: {self._authn_method}"
         )
+
+    def _token_with_secret(self) -> IDaaSTokenResponse:
+        if self._client_secret_supplier is None:
+            client_secret = os.getenv("ALIBABA_CLOUD_EIAM_APP_CLIENT_SECRET")
+            if not client_secret or not client_secret.strip():
+                raise ValueError("clientSecret is blank")
+        else:
+            client_secret = read_credential_source(self._client_secret_supplier)
+        request = (
+            OAuth2TokenUtil.get_token_with_client_secret_basic
+            if self._authn_method == TokenAuthnMethod.CLIENT_SECRET_BASIC
+            else OAuth2TokenUtil.get_token_with_client_secret_post
+        )
+        return request(self._client_id, client_secret, self._token_endpoint, self._scope)
+
+    def _token_with_assertion(self) -> IDaaSTokenResponse:
+        if self._client_assertion_provider is None:
+            raise ValueError("clientAssertionProvider is null")
+        assertion = read_credential_source(self._client_assertion_provider.get_client_assertion)
+        if self._authn_method == TokenAuthnMethod.PRIVATE_KEY_JWT:
+            assertion = validate_private_key_assertion(assertion)
+        return OAuth2TokenUtil.get_token_with_client_assertion(
+            self._client_id, assertion, self._token_endpoint, self._scope
+        )
+
+    def _token_with_pkcs7(self) -> IDaaSTokenResponse:
+        if not self._application_federated_credential_name or not self._application_federated_credential_name.strip():
+            raise ValueError("applicationFederatedCredentialName is blank")
+        if self._attested_document_provider is None:
+            raise ValueError("attestedDocumentProvider is null")
+        document = read_credential_source(self._attested_document_provider.get_attested_document)
+        if not document or not document.strip():
+            raise CredentialException("EmptyAttestedDocument", "Attested document is empty")
+        return OAuth2TokenUtil.get_token_with_pkcs7_attested_document(
+            self._client_id,
+            self._application_federated_credential_name,
+            document,
+            self._token_endpoint,
+            self._scope,
+        )
+
+    def _token_with_oidc(self) -> IDaaSTokenResponse:
+        if not self._application_federated_credential_name or not self._application_federated_credential_name.strip():
+            raise ValueError("applicationFederatedCredentialName is blank")
+        if self._oidc_token_provider is None:
+            raise ValueError("oidcTokenProvider is null")
+        human = isinstance(self._oidc_token_provider, HumanFederatedOidcTokenProvider)
+        if human:
+            HttpClientFactory._require_verified_tls(self._http_context[0])
+        assertion = read_credential_source(self._oidc_token_provider.get_oidc_token)
+        if not assertion or not assertion.strip():
+            raise CredentialException("EmptyOidcToken", "OIDC credential source returned an empty token")
+        try:
+            return OAuth2TokenUtil.get_token_with_oidc_federated_credential(
+                self._client_id, self._application_federated_credential_name, assertion,
+                self._token_endpoint, self._scope,
+            )
+        except ClientException as error:
+            if human and _denies_federation(error):
+                self._cached_result_supplier._discard_rejected_value()
+            raise
+
+    def _token_with_pca(self) -> IDaaSTokenResponse:
+        if not self._application_federated_credential_name or not self._application_federated_credential_name.strip():
+            raise ValueError("applicationFederatedCredentialName is blank")
+        if not self._client_x509_certificate or not self._client_x509_certificate.strip():
+            raise ValueError("clientX509Certificate is blank")
+        if not self._x509_cert_chains or not self._x509_cert_chains.strip():
+            raise ValueError("x509CertChains is blank")
+        if self._client_assertion_provider is None:
+            raise ValueError("clientAssertionProvider is null")
+        return OAuth2TokenUtil.get_token_with_pca(
+            self._client_id,
+            self._application_federated_credential_name,
+            self._client_x509_certificate,
+            self._x509_cert_chains,
+            read_credential_source(self._client_assertion_provider.get_client_assertion),
+            self._token_endpoint,
+            self._scope,
+        )
+
+    def _token_with_plugin(self) -> IDaaSTokenResponse:
+        if not self._plugin_name or not self._plugin_name.strip():
+            raise ValueError("plugin_name is blank")
+        with self._plugin_context():
+            return OAuth2TokenUtil.get_token_with_plugin(self._plugin_name, self._scope)
 
     def _refresh_credential(self) -> RefreshResult[IDaaSCredential]:
         """
@@ -319,19 +334,27 @@ class IDaaSMachineCredentialProvider(AbstractRefreshedCredentialProvider[IDaaSCr
         Returns:
             RefreshResult containing the new credential and timing information.
         """
-        token_response = self._get_token_from_idaas()
-        logger.info(f"Machine Credential refresh, time: {datetime.now()}")
+        request_started_at = time.time()
+        with HttpClientFactory._use_context(self._http_context):
+            token_response = self._get_token_from_idaas()
+        if not isinstance(token_response, IDaaSTokenResponse):
+            raise CredentialException("InvalidTokenResponse", "Expected IDaaSTokenResponse")
+        # Credential sources can retain their response; the cache owns its own snapshot.
+        token_response = copy(token_response)
+        token_response.validate_at_delivery(request_started_at)
+        deadline = token_response.expires_at
+        if deadline is None:
+            raise CredentialException("InvalidTokenResponse", "Missing token expiration")
+        try:
+            expires_at = datetime.fromtimestamp(deadline, tz=timezone.utc)
+        except (ValueError, OSError, OverflowError):
+            raise CredentialException("InvalidTokenResponse", "Token expiration is out of range") from None
+        # Thresholds already due when the request finishes stay due.
+        ttl = token_response.expires_in
+        stale_time = datetime.fromtimestamp(max(0.0, deadline - ttl / 5), tz=timezone.utc)
+        prefetch_time = datetime.fromtimestamp(max(0.0, deadline - ttl / 3), tz=timezone.utc)
 
-        # Calculate stale time (4/5 of expires_in) and prefetch time (2/3 of expires_in)
-        # Convert timestamp to timezone-aware datetime in UTC
-        from datetime import timezone
-
-        expires_at = datetime.fromtimestamp(token_response.expires_at, tz=timezone.utc)
-        expires_in_seconds = token_response.expires_in
-        stale_time = expires_at - timedelta(seconds=expires_in_seconds // 5)
-        prefetch_time = expires_at - timedelta(seconds=expires_in_seconds // 3)
-
-        return RefreshResult.builder(token_response).stale_time(stale_time).prefetch_time(prefetch_time).build()
+        return RefreshResult(token_response, stale_time, prefetch_time, expires_at)
 
     @staticmethod
     def builder() -> "IDaaSMachineCredentialProviderBuilder":
@@ -344,9 +367,9 @@ class IDaaSMachineCredentialProviderBuilder:
 
     def __init__(self):
         """Initialize the builder."""
-        self._client_id: Optional[str] = None
-        self._scope: Optional[str] = None
-        self._token_endpoint: Optional[str] = None
+        self._client_id = ""
+        self._scope = ""
+        self._token_endpoint = ""
         self._authn_method = TokenAuthnMethod.CLIENT_SECRET_POST
         self._client_secret_supplier: Optional[Callable[[], str]] = None
         self._client_assertion_provider: Optional[JwtClientAssertionProvider] = None
@@ -355,8 +378,8 @@ class IDaaSMachineCredentialProviderBuilder:
         self._oidc_token_provider: Optional[OidcTokenProvider] = None
         self._client_x509_certificate: Optional[str] = None
         self._x509_cert_chains: Optional[str] = None
-        self._async_credential_update_enabled = False
-        self._stale_value_behavior = StaleValueBehavior.STRICT
+        self._async_credential_update_enabled = True
+        self._stale_value_behavior = StaleValueBehavior.LENIENT
         self._plugin_name: Optional[str] = None
 
     def client_id(self, value: str) -> "IDaaSMachineCredentialProviderBuilder":
