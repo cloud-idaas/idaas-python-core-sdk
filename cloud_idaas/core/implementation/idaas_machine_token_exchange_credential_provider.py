@@ -96,7 +96,7 @@ class IDaaSMachineTokenExchangeCredentialProvider(IDaaSTokenExchangeCredentialPr
         """Exchange a token; explicit authentication bypasses the configured credential sources."""
         self._ensure_open()
         if isinstance(self.oidc_token_provider, HumanFederatedOidcTokenProvider):
-            HttpClientFactory._require_verified_tls(self._http_context[0])
+            HttpClientFactory._require_verified_tls(self._http_context.transport)
         if StringUtil.is_blank(subject_token):
             raise ValueError("subject_token is blank")
         if StringUtil.is_blank(subject_token_type):

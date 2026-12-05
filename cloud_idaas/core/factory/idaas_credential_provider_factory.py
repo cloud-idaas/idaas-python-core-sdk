@@ -161,7 +161,7 @@ class IDaaSCredentialProviderFactory:
                 previous = cls._idaas_client_config
                 try:
                     with HttpClientFactory._publish_context(
-                        candidate.http_configuration, context[0], attempt.done.done
+                        candidate.http_configuration, context.transport, attempt.done.done
                     ):
                         cls._idaas_client_config = candidate
                         cls._credential_providers[scope] = provider

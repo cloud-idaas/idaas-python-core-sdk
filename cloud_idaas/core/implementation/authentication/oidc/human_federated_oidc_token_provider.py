@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from typing import Callable, Optional
 from urllib.parse import urlsplit
 
+from cloud_idaas.core._safe_exception import CONNECT_FAILURE_CODES
 from cloud_idaas.core.cache import RefreshResult, StaleValueBehavior
 from cloud_idaas.core.credential import IDaaSTokenResponse
 from cloud_idaas.core.exceptions import (
@@ -266,7 +267,7 @@ class HumanFederatedOidcTokenProvider(AbstractRefreshedCredentialProvider[IDaaST
             status = error.status_code
             return status in (408, 429) or 500 <= status < 600
         if isinstance(error, ClientException):
-            return error.error_code == "ConnectTimeOut"
+            return isinstance(error.error_code, str) and error.error_code in CONNECT_FAILURE_CODES
         return isinstance(error, (ServerException, HttpException))
 
     @staticmethod

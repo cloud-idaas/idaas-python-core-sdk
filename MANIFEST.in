@@ -7,6 +7,7 @@ include SECURITY.md
 recursive-include docs *.md
 include LICENSE
 include pyproject.toml
+include CHANGELOG.md
 
 # Include all Python files in the cloud_idaas package
 recursive-include cloud_idaas *.py
@@ -17,6 +18,14 @@ exclude .gitignore
 exclude pytest.ini
 exclude uv.lock
 exclude MANIFEST.in
+exclude AGENTS.md
+prune openspec
+prune agent-rules
+prune agent-references
+prune .lingma
+prune .pytest_cache
+prune htmlcov
+exclude .coverage
 recursive-exclude tests *
 recursive-exclude samples *
 include samples/human-federation.example.json

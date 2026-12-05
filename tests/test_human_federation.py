@@ -187,6 +187,19 @@ def test_host_prompt_failure_preserves_description_and_redacts_prompt_material(s
         ("LENIENT", 60, ClientException("ConnectTimeOut", "fixture", status_code=403), False),
         ("LENIENT", 60, ClientException("invalid_grant", "fixture", status_code=403), False),
         ("LENIENT", -1, ClientException("invalid_grant", "fixture", status_code=429), False),
+        ("LENIENT", 60, ClientException("ProxyError", "CONNECT rejected"), False),
+        ("LENIENT", 60, ClientException("ProxyConnectError", "fixture", status_code=403), False),
+        *[
+            (mode, ttl, ClientException(code, "fixture"), deliver)
+            for code in (
+                "ConnectTimeOut",
+                "DnsResolutionError",
+                "ConnectionRefused",
+                "ConnectError",
+                "ProxyConnectError",
+            )
+            for mode, ttl, deliver in (("LENIENT", 60, True), ("LENIENT", -1, False), ("STRICT", 60, False))
+        ],
     ],
 )
 @requires_disk_cache
@@ -202,7 +215,9 @@ def test_restart_fallback_checks_delivery_expiration_and_refresh_error(session, 
         else:
             with pytest.raises(CacheException) as caught:
                 current.get_credential()
-            assert caught.value.cause is error
+            assert caught.value.cause is not error
+            assert caught.value.cause.error_code == error.error_code
+            assert caught.value.__cause__ is caught.value.cause
     refresh.assert_called_once()
     authorize.assert_not_called()
 
@@ -576,13 +591,18 @@ def _target_arguments(source):
 
 
 def _target_response(token="target"):
-    return HttpResponse(200, json.dumps({
-        "access_token": token,
-        "expires_in": 60,
-        "token_type": "Bearer",
-        "scope": "api|read",
-        "issued_token_type": OAuth2Constants.ACCESS_TOKEN_TYPE_VALUE,
-    }))
+    return HttpResponse(
+        200,
+        json.dumps(
+            {
+                "access_token": token,
+                "expires_in": 60,
+                "token_type": "Bearer",
+                "scope": "api|read",
+                "issued_token_type": OAuth2Constants.ACCESS_TOKEN_TYPE_VALUE,
+            }
+        ),
+    )
 
 
 def test_target_response_latency_does_not_postpone_refresh_thresholds(session, monkeypatch):

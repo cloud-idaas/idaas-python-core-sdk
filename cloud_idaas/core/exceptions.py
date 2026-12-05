@@ -134,7 +134,14 @@ class ConfigException(ClientException):
 class CacheException(_CodeMessageException):
     """
     Exception thrown when a cache operation fails.
+
+    ``cached_credential_expired`` marks a refresh failure after the locally
+    cached credential reached its hard deadline.
     """
+
+    request_id: Optional[str] = None
+    status_code: Optional[int] = None
+    cached_credential_expired: bool = False
 
 
 class ConcurrentOperationException(ClientException):
@@ -155,9 +162,15 @@ class CredentialException(_CodeMessageException):
     Exception thrown when a credential operation fails.
     """
 
+    status_code: Optional[int] = None
+
     def __init__(
-        self, error_code: Optional[_ExceptionCode] = None, error_message: Optional[str] = None,
-        cause: Optional[Exception] = None, *, request_id: Optional[str] = None,
+        self,
+        error_code: Optional[_ExceptionCode] = None,
+        error_message: Optional[str] = None,
+        cause: Optional[Exception] = None,
+        *,
+        request_id: Optional[str] = None,
     ):
         super().__init__(error_code, error_message, cause)
         self.request_id = request_id
@@ -190,6 +203,9 @@ class IDaaSUnexpectedException(Exception):
     This is a runtime exception for unexpected situations that are not
     covered by other exception types.
     """
+
+    request_id: Optional[str] = None
+    status_code: Optional[int] = None
 
     def __init__(
         self,

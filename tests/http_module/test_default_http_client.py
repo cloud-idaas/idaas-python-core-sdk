@@ -3,9 +3,14 @@ Tests for DefaultHttpClient class
 """
 
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from unittest.mock import MagicMock, patch
 
-from cloud_idaas.core import Builder, ClientException, ContentType, ServerException
+import urllib3
+
+from cloud_idaas.core import Builder, ClientException, ConfigException, ContentType, ServerException
+from cloud_idaas.core.config import HttpConfiguration
 from cloud_idaas.core.http.default_http_client import DefaultHttpClient, HttpClientFactory
 from cloud_idaas.core.http.http_method import HttpMethod
 
@@ -28,6 +33,154 @@ class TestDefaultHttpClient(unittest.TestCase):
         client = DefaultHttpClient(connect_timeout=3000, read_timeout=5000)
         self.assertEqual(client._connect_timeout, 3.0)
         self.assertEqual(client._read_timeout, 5.0)
+
+    @patch("cloud_idaas.core.http.default_http_client.urllib3.PoolManager")
+    @patch("cloud_idaas.core.http._environment_proxy.urllib3.ProxyManager")
+    def test_close_clears_direct_and_proxy_pools_once(self, mock_proxy_manager, mock_pool_manager):
+        configuration = HttpConfiguration.from_dict(
+            {"useHttpsProxy": True, "httpsProxy": "http://proxy.example.invalid:3128"}
+        )
+        client = DefaultHttpClient(proxy_configuration=configuration)
+        url = "https://pam.example.invalid"
+        self.assertIs(client._get_http(url), mock_proxy_manager.return_value)
+
+        client.close()
+        client.close()
+
+        for request_url in ("http://169.254.169.254", url):
+            with self.subTest(url=request_url):
+                with self.assertRaises(ConfigException) as raised:
+                    client.send(Builder().url(request_url).build())
+                self.assertEqual(raised.exception.error_code, "HttpClientClosed")
+        mock_pool_manager.return_value.clear.assert_called_once_with()
+        mock_proxy_manager.return_value.clear.assert_called_once_with()
+        mock_proxy_manager.assert_called_once()
+        self.assertEqual(client._proxy_clients, {})
+
+    @patch("cloud_idaas.core.http.default_http_client.urllib3.PoolManager")
+    def test_close_clears_pools_after_an_inflight_request(self, mock_pool_manager):
+        entered, release = Event(), Event()
+
+        def send_request(**kwargs):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return MagicMock(status=200, data=b"{}")
+
+        mock_pool_manager.return_value.request.side_effect = send_request
+        client = DefaultHttpClient(use_env_proxy=False)
+        request = Builder().url("https://pam.example.invalid").build()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            pending = executor.submit(client.send, request)
+            try:
+                self.assertTrue(entered.wait(5))
+                client.close()
+                mock_pool_manager.return_value.clear.assert_not_called()
+                with self.assertRaises(ConfigException):
+                    client.send(request)
+            finally:
+                release.set()
+            self.assertEqual(pending.result(timeout=5).status_code, 200)
+        client.close()
+        mock_pool_manager.return_value.request.assert_called_once()
+        mock_pool_manager.return_value.clear.assert_called_once_with()
+
+    def test_close_preserves_admitted_deadline_request(self):
+        url = "https://pam.example.invalid"
+        for proxy_enabled in (False, True):
+            with self.subTest(proxy_enabled=proxy_enabled):
+                configuration = HttpConfiguration()
+                if proxy_enabled:
+                    configuration.use_https_proxy = True
+                    configuration.https_proxy = "http://test-user:test-password@proxy.example.invalid:3128"
+                client = DefaultHttpClient(use_env_proxy=False, proxy_configuration=configuration)
+                selected = client._get_http(url)
+                create_manager = client._new_request_manager
+                entered, release = Event(), Event()
+
+                def create_after_close(selected_route):
+                    entered.set()
+                    self.assertTrue(release.wait(5))
+                    return create_manager(selected_route)
+
+                request = Builder().url(url).build()
+                request.timeout_seconds = 10
+                response = urllib3.HTTPResponse(status=200, body=b"{}")
+                with (
+                    patch.object(client, "_new_request_manager", side_effect=create_after_close),
+                    patch.object(urllib3.PoolManager, "request", autospec=True, return_value=response) as send,
+                    ThreadPoolExecutor(max_workers=1) as executor,
+                ):
+                    pending = executor.submit(client.send, request)
+                    try:
+                        self.assertTrue(entered.wait(5))
+                        client.close()
+                        with self.assertRaises(ConfigException) as raised:
+                            client.send(request)
+                        self.assertEqual(raised.exception.error_code, "HttpClientClosed")
+                    finally:
+                        release.set()
+                    self.assertEqual(pending.result(timeout=5).status_code, 200)
+                    self.assertEqual(send.call_count, 1)
+                    isolated = send.call_args.args[0]
+                    self.assertIsNot(isolated, selected)
+                    self.assertEqual(isinstance(isolated, urllib3.ProxyManager), proxy_enabled)
+                    if proxy_enabled:
+                        self.assertEqual(isolated.proxy, selected.proxy)
+                        self.assertEqual(isolated.proxy_headers, selected.proxy_headers)
+
+    @patch("cloud_idaas.core.http.default_http_client.urllib3.PoolManager")
+    def test_timeout_classification_uses_exception_type(self, mock_pool_manager):
+        request = Builder().http_method(HttpMethod.GET).url("http://127.0.0.1/token").build()
+        pool = urllib3.HTTPConnectionPool("127.0.0.1")
+        cases = (
+            (urllib3.exceptions.ReadTimeoutError(pool, "/token", "read timed out"), ServerException, "ReadTimeOut"),
+            (urllib3.exceptions.ConnectTimeoutError("connect timed out"), ClientException, "ConnectTimeOut"),
+        )
+        for error, expected_type, expected_code in cases:
+            with self.subTest(expected_code=expected_code):
+                mock_pool_manager.return_value.request.side_effect = error
+                with self.assertRaises(expected_type) as raised:
+                    DefaultHttpClient().send(request)
+                self.assertEqual(raised.exception.error_code, expected_code)
+
+    @patch("cloud_idaas.core.http.default_http_client.urllib3.PoolManager")
+    def test_default_user_agent_reaches_http_transport(self, mock_pool_manager):
+        from cloud_idaas.core import __version__
+
+        self.assertTrue(__version__)
+        response = MagicMock(status=200, data=b"{}")
+        mock_pool_manager.return_value.request.return_value = response
+        client = DefaultHttpClient()
+        request = Builder().http_method(HttpMethod.POST).url("https://example.com/token").build()
+        client.send(request)
+        headers = mock_pool_manager.return_value.request.call_args.kwargs["headers"]
+        self.assertIn("idaas-python-core-sdk/" + __version__, headers["User-Agent"])
+        self.assertIn("Python/", headers["User-Agent"])
+
+    def test_component_user_agent_uses_active_request_configuration(self):
+        config = HttpConfiguration.from_dict({"userAgentApplicationName": "bound-app"})
+        context = HttpClientFactory._configuration_context(config)
+
+        with HttpClientFactory._use_context(context):
+            user_agent = HttpClientFactory.get_user_agent(components=(("sample-sdk", "1.0"),))
+            self.assertIn("sample-sdk/1.0", user_agent.split())
+            self.assertIn("app/bound-app", user_agent.split())
+            self.assertNotIn("sample-sdk/1.0", HttpClientFactory.get_user_agent().split())
+
+    @patch("cloud_idaas.core.http.default_http_client.urllib3.PoolManager")
+    def test_explicit_user_agent_is_preserved_case_insensitively(self, mock_pool_manager):
+        mock_pool_manager.return_value.request.return_value = MagicMock(status=200, data=b"{}")
+        request = (
+            Builder()
+            .http_method(HttpMethod.POST)
+            .url("https://example.com/token")
+            .headers({"user-agent": ["caller/1.0"]})
+            .build()
+        )
+        DefaultHttpClient().send(request)
+        headers = mock_pool_manager.return_value.request.call_args.kwargs["headers"]
+        self.assertEqual(headers["user-agent"], "caller/1.0")
+        self.assertNotIn("User-Agent", headers)
 
     @patch("cloud_idaas.core.http.default_http_client.urllib3.PoolManager")
     def test_send_get_request(self, mock_pool_manager):

@@ -195,7 +195,7 @@ def test_tls_verification_against_untrusted_loopback_certificate(tmp_path, skip)
             assert token.access_token == "fake-access"
             assert len(seen) == 1
         else:
-            with pytest.raises(Exception, match="CERTIFICATE_VERIFY_FAILED"):
+            with pytest.raises(Exception, match="TLS connection or certificate validation failed"):
                 OAuth2TokenUtil.get_token_with_client_secret_basic("fake-client", "fake-secret", url, "api|read")
             assert seen == []
 
@@ -349,8 +349,12 @@ def test_explicit_authentication_checks_human_exchange_transport(monkeypatch):
     source = Mock(spec=HumanFederatedOidcTokenProvider)
     HttpClientFactory.set_http_client(transport)
     provider = IDaaSMachineTokenExchangeCredentialProvider(
-        "test-client", "api|read", "https://example.test/token", authn_method=TokenAuthnMethod.OIDC,
-        oidc_token_provider=source, application_federated_credential_name="rule",
+        "test-client",
+        "api|read",
+        "https://example.test/token",
+        authn_method=TokenAuthnMethod.OIDC,
+        oidc_token_provider=source,
+        application_federated_credential_name="rule",
     )
     try:
         with pytest.raises(ConfigException) as error:
@@ -387,6 +391,7 @@ def test_exchange_closed_during_request_never_delivers_result():
         with pytest.raises(CredentialException, match="closed"):
             result.result(timeout=2)
 
+
 @pytest.mark.parametrize("exchange", [False, True], ids=["machine", "exchange"])
 @pytest.mark.parametrize(
     "method,option,callback",
@@ -406,9 +411,14 @@ def test_credential_source_errors_are_detached(exchange, method, option, callbac
     (getattr(source, callback) if callback else source).side_effect = original
     provider_type = IDaaSMachineTokenExchangeCredentialProvider if exchange else IDaaSMachineCredentialProvider
     provider = provider_type(
-        client_id="client", scope="api|read", token_endpoint="https://issuer.invalid/token",
-        authn_method=method, application_federated_credential_name="federated",
-        client_x509_certificate="fixture-leaf", x509_cert_chains="fixture-chain", **{option: source},
+        client_id="client",
+        scope="api|read",
+        token_endpoint="https://issuer.invalid/token",
+        authn_method=method,
+        application_federated_credential_name="federated",
+        client_x509_certificate="fixture-leaf",
+        x509_cert_chains="fixture-chain",
+        **{option: source},
     )
     try:
         with pytest.raises(category if exchange else CacheException) as caught:
@@ -446,7 +456,9 @@ def test_signing_sources_do_not_propagate_opaque_exception_payloads():
         provider.get_client_assertion()
     assert failed.value.error_message == "refresh unavailable; token=<redacted>"
     assert (failed.value.status_code, failed.value.error_code, failed.value.request_id) == (
-        503, "ServiceUnavailable", "req/7"
+        503,
+        "ServiceUnavailable",
+        "req/7",
     )
     assert failed.value.cause is None and failed.value.__context__ is None
 

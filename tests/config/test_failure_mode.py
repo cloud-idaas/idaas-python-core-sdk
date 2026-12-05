@@ -177,15 +177,24 @@ def test_public_factory_applies_policy_to_refresh_and_hard_expiry(entry, policy,
     clock[0] += 110  # Past the wait boundary, before the actual 120-second expiry.
     transport.unavailable = True
     if strict:
-        with pytest.raises(CacheException):
+        with pytest.raises(CacheException) as caught:
             provider.get_credential()
+        error = caught.value
+        assert error.error_code == "upstream_down"
+        assert error.cause is error.__cause__
+        assert error.cause.status_code == 503
     else:
         assert provider.get_credential().access_token == "DUMMY_ACCESS"
     assert transport.calls == 2
 
     clock[0] += 11
-    with pytest.raises(CacheException):
+    with pytest.raises(CacheException) as caught:
         provider.get_credential()
+    error = caught.value
+    assert error.error_code == "ExpiredCredential"
+    assert error.cause is error.__cause__
+    assert error.cause.error_code == "upstream_down"
+    assert error.status_code == error.cause.status_code == 503
 
 
 @pytest.mark.parametrize(

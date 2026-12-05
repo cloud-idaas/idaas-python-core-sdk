@@ -37,6 +37,35 @@ class TestIDaaSCredentialProviderFactory(unittest.TestCase):
         """Clean up after each test method."""
         IDaaSCredentialProviderFactory.reset()
 
+    def test_missing_authentication_configuration_is_a_config_error(self):
+        config = IDaaSClientConfig()
+        config.idaas_instance_id = "test-instance"
+        config.client_id = "test-client"
+        config.issuer = "https://example.com"
+        config.token_endpoint = "https://example.com/token"
+        config.scope = "urn:offline|read"
+        config.authn_configuration = None
+        with self.assertRaises(ConfigException):
+            IDaaSCredentialProviderFactory.init_with_config(config)
+
+    def test_object_initialization_rejects_invalid_http_timeouts(self):
+        for field, value in (("connect_timeout", 2000.5), ("read_timeout", 60001)):
+            with self.subTest(field=field, value=value):
+                IDaaSCredentialProviderFactory.reset()
+                config = IDaaSClientConfig()
+                config.idaas_instance_id = "test-instance"
+                config.client_id = "test-client"
+                config.issuer = "https://example.com"
+                config.token_endpoint = "https://example.com/token"
+                config.scope = "urn:offline|read"
+                auth = IdentityAuthenticationConfiguration()
+                auth.authn_method = TokenAuthnMethod.CLIENT_SECRET_POST
+                auth.client_secret_env_var_name = "TEST_SECRET"
+                config.authn_configuration = auth
+                setattr(config.http_configuration, field, value)
+                with self.assertRaises(ConfigException):
+                    IDaaSCredentialProviderFactory.init_with_config(config)
+
     def test_init_when_already_initialized(self):
         """Test init method when factory is already initialized."""
         # First initialization
@@ -88,6 +117,27 @@ class TestIDaaSCredentialProviderFactory(unittest.TestCase):
         mock_config_reader.get_config_as_string.assert_called_once()
         mock_json_util.parse_object.assert_called_once()
         self.assertTrue(IDaaSCredentialProviderFactory._initialized)
+
+    def test_file_init_does_not_log_success_if_provider_warmup_fails(self):
+        module = "cloud_idaas.core.factory.idaas_credential_provider_factory"
+        with (
+            patch(module + ".ConfigReader") as reader,
+            patch(module + ".JSONUtil") as json_util,
+            patch.object(IDaaSCredentialProviderFactory, "_validate_client_config"),
+            patch.object(IDaaSCredentialProviderFactory, "_validate_http_config"),
+            patch.object(
+                IDaaSCredentialProviderFactory,
+                "_create_credential_provider",
+                side_effect=RuntimeError("offline failure"),
+            ),
+            patch(module + ".logger") as captured,
+        ):
+            reader.get_config_as_string.return_value = "{}"
+            json_util.parse_object.return_value = IDaaSClientConfig()
+            json_util.parse_object.return_value.scope = "aud|read"
+            with self.assertRaises(RuntimeError):
+                IDaaSCredentialProviderFactory.init()
+            self.assertFalse(any("Factory initialized." in str(call) for call in captured.info.call_args_list))
 
     @patch("cloud_idaas.core.factory.idaas_credential_provider_factory.ConfigReader")
     @patch(

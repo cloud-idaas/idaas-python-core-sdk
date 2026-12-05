@@ -3,6 +3,7 @@
 import base64
 import binascii
 import json
+import re
 from asyncio import CancelledError as AsyncCancelledError
 from collections import deque
 from collections.abc import Callable
@@ -11,6 +12,7 @@ from http import HTTPStatus
 from typing import Literal, Optional, TypeVar, Union
 from urllib.parse import parse_qsl
 
+from cloud_idaas.core._safe_exception import TRANSPORT_ERROR_MESSAGES, wrap_safe_exception
 from cloud_idaas.core.constants import ErrorCode
 from cloud_idaas.core.exceptions import (
     CacheException,
@@ -83,20 +85,40 @@ def request_secrets(request: HttpRequest) -> tuple[str, ...]:
     return tuple(dict.fromkeys(filter(None, values)))
 
 
-def _public_http_error(
-    category: Union[type[ClientException], type[ServerException]], code, request_id, status,
-    description=None, secrets: tuple[str, ...] = (),
-) -> IDaaSException:
+def _safe_http_status(status) -> Optional[int]:
     if isinstance(status, HTTPStatus):
         status = status.value
-    if type(status) is not int or not 100 <= status <= 599:
-        status = None
+    return status if type(status) is int and 100 <= status <= 599 else None
+
+
+def _safe_request_id(request_id, secrets: tuple[str, ...]) -> Optional[str]:
+    public_id = safe_text(request_id, secrets)
+    if public_id != request_id or not isinstance(public_id, str) or len(public_id) > 128:
+        return None
+    return public_id
+
+
+def _public_http_error(
+    category: Union[type[ClientException], type[ServerException]],
+    code,
+    request_id,
+    status,
+    description=None,
+    secrets: tuple[str, ...] = (),
+) -> IDaaSException:
+    status = _safe_http_status(status)
     if isinstance(code, ErrorCode):
         code = code.value
+    public_code = safe_text(code, secrets)
+    if (
+        not isinstance(public_code, str)
+        or re.fullmatch(r"(?:[A-Za-z][A-Za-z0-9_.-]{0,127}|[1-5][0-9]{2})", public_code) is None
+    ):
+        public_code = str(status or "OAuthRequestFailed")
     return category(
-        safe_text(code, secrets) or str(status or "OAuthRequestFailed"),
+        public_code,
         safe_text(description, secrets) or "HTTP request failed",
-        request_id=safe_text(request_id, secrets),
+        request_id=_safe_request_id(request_id, secrets),
         status_code=status,
     )
 
@@ -105,6 +127,17 @@ def copy_http_error(exc: Union[ClientException, ServerException], secrets: tuple
     if isinstance(exc, ConfigException):
         code = exc.error_code if isinstance(exc.error_code, ErrorCode) else safe_text(exc.error_code, secrets)
         return ConfigException(code, safe_text(exc.error_message, secrets) or "Invalid configuration")
+    from cloud_idaas.core.exceptions import ConcurrentOperationException
+
+    if isinstance(exc, ConcurrentOperationException):
+        return ConcurrentOperationException(
+            safe_text(exc.error_code, secrets) or "RefreshTimeout",
+            safe_text(exc.error_message, secrets) or "Refresh timed out",
+        )
+    if isinstance(exc.error_code, str) and exc.error_code in TRANSPORT_ERROR_MESSAGES:
+        cause = wrap_safe_exception(exc, CredentialException, "Credential acquisition failed").cause
+        assert isinstance(cause, IDaaSException)
+        return cause
     category = ServerException if isinstance(exc, ServerException) else ClientException
     return _public_http_error(category, exc.error_code, exc.request_id, exc.status_code, exc.error_message, secrets)
 
@@ -128,25 +161,43 @@ def _classified_cause(exc: BaseException, secrets: tuple[str, ...]) -> Optional[
     return None
 
 
+def _copy_http_exception(exc: HttpException, secrets: tuple[str, ...]) -> HttpException:
+    return HttpException(safe_text(exc.message, secrets) or "HTTP request failed", _classified_cause(exc, secrets))
+
+
 def _copy_credential_error(exc: CredentialException, secrets: tuple[str, ...]) -> CredentialException:
+    cause = _classified_cause(exc, secrets)
+    if cause is None and isinstance(exc.cause, HttpException):
+        cause = _copy_http_exception(exc.cause, secrets)
     code = exc.error_code.value if isinstance(exc.error_code, ErrorCode) else exc.error_code
-    return CredentialException(
+    failure = CredentialException(
         safe_text(code, secrets) or "CredentialRequestFailed",
         safe_text(exc.error_message, secrets) or "Credential request failed",
-        cause=_classified_cause(exc, secrets),
-        request_id=safe_text(exc.request_id, secrets),
+        cause=cause,
+        request_id=_safe_request_id(exc.request_id, secrets) or getattr(cause, "request_id", None),
     )
+    failure.status_code = _safe_http_status(getattr(exc, "status_code", None)) or getattr(cause, "status_code", None)
+    return failure
 
 
 def _copy_cache_error(exc: CacheException, secrets: tuple[str, ...]) -> CacheException:
     cause = _classified_cause(exc, secrets)
-    if cause is None and isinstance(exc.cause, CredentialException):
-        cause = _copy_credential_error(exc.cause, secrets)
+    if cause is None:
+        if isinstance(exc.cause, CredentialException):
+            cause = _copy_credential_error(exc.cause, secrets)
+        elif isinstance(exc.cause, HttpException):
+            cause = _copy_http_exception(exc.cause, secrets)
     code = exc.error_code.value if isinstance(exc.error_code, ErrorCode) else exc.error_code
-    return CacheException(
+    failure = CacheException(
         safe_text(code, secrets) or "CacheRefreshFailed",
-        safe_text(exc.error_message, secrets) or "Credential cache refresh failed", cause,
+        safe_text(exc.error_message, secrets) or "Credential cache refresh failed",
+        cause,
     )
+    failure.request_id = _safe_request_id(exc.request_id, secrets) or getattr(cause, "request_id", None)
+    failure.status_code = _safe_http_status(exc.status_code) or getattr(cause, "status_code", None)
+    failure.cached_credential_expired = exc.cached_credential_expired
+    failure.__cause__ = cause
+    return failure
 
 
 def read_credential_source(operation: Callable[[], _T]) -> _T:
@@ -155,7 +206,9 @@ def read_credential_source(operation: Callable[[], _T]) -> _T:
 
 
 def call_external(
-    operation: Callable[[], _T], *, secrets: tuple[str, ...] = (),
+    operation: Callable[[], _T],
+    *,
+    secrets: tuple[str, ...] = (),
     origin: Literal["transport", "plugin", "source"] = "transport",
 ) -> _T:
     """Copy useful diagnostics while detaching third-party request objects and exception chains."""
@@ -169,9 +222,7 @@ def call_external(
         else:
             failure = copy_http_error(exc, secrets)
     except HttpException as exc:
-        failure = HttpException(
-            safe_text(exc.message, secrets) or "HTTP request failed", _classified_cause(exc, secrets)
-        )
+        failure = _copy_http_exception(exc, secrets)
     except CredentialException as exc:
         if origin == "source" and isinstance(exc, _DeviceAuthorizationInteractionRequired):
             failure = _DeviceAuthorizationInteractionRequired()
@@ -185,7 +236,8 @@ def call_external(
             cause = _classified_cause(exc, secrets)
             failure = (
                 CredentialException("PluginRequestFailed", message or "Plugin token request failed", cause)
-                if origin == "plugin" else HttpException(message or "HTTP request failed", cause)
+                if origin == "plugin"
+                else HttpException("HTTP request failed", cause)
             )
     raise failure
 
@@ -203,6 +255,8 @@ def _source_failure(exc: Exception, secrets: tuple[str, ...]) -> IDaaSException:
         category = ClientException if status < 500 else ServerException
         return _public_http_error(category, code, request_id, status, detail, secrets)
     return CredentialException(
-        safe_text(code, secrets) or "CredentialSourceFailed", safe_text(detail, secrets) or "Credential source failed",
-        cause=_classified_cause(exc, secrets), request_id=safe_text(request_id, secrets),
+        safe_text(code, secrets) or "CredentialSourceFailed",
+        safe_text(detail, secrets) or "Credential source failed",
+        cause=_classified_cause(exc, secrets),
+        request_id=safe_text(request_id, secrets),
     )

@@ -117,6 +117,7 @@ from cloud_idaas.core.provider import (
 # Util
 from cloud_idaas.core.util import (
     BrowserUtil,
+    CloudCredentialUtil,
     ConfigReader,
     ExceptionAnalyzer,
     FileUtil,
@@ -143,6 +144,7 @@ del metadata  # avoids polluting the results of dir(__package__)
 __author__ = "AlibabaCloud IDaaS Team"
 
 __all__ = [
+    "CloudCredentialUtil",
     # Constants
     "AuthenticationConstants",
     "ConfigPathConstants",

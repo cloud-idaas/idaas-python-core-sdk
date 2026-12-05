@@ -5,6 +5,7 @@ This module provides a JWT client assertion provider that uses
 private key for signing.
 """
 
+import base64
 import hashlib
 import threading
 import uuid
@@ -16,6 +17,48 @@ from cloud_idaas.core.http._diagnostics import read_credential_source
 from cloud_idaas.core.provider.jwt_client_assertion_provider import JwtClientAssertionProvider
 from cloud_idaas.core.util._authentication_validation import validate_pca_key
 from cloud_idaas.core.util.pki_util import PkiUtil
+
+
+def _is_rsa_pss_pkcs8(pem: str) -> bool:
+    """Inspect PKCS#8 AlgorithmIdentifier without exposing key material."""
+    if not isinstance(pem, str) or "-----BEGIN PRIVATE KEY-----" not in pem:
+        return False
+    try:
+        lines = (line.strip() for line in pem.strip().splitlines())
+        data = base64.b64decode("".join(line for line in lines if not line.startswith("-----")), validate=True)
+
+        def tlv(offset):
+            tag = data[offset]
+            length = data[offset + 1]
+            offset += 2
+            if length & 0x80:
+                count = length & 0x7F
+                if not 1 <= count <= 4:
+                    raise ValueError("invalid DER length")
+                length = int.from_bytes(data[offset : offset + count], "big")
+                offset += count
+            end = offset + length
+            if end > len(data):
+                raise ValueError("truncated DER")
+            return tag, offset, end
+
+        outer_tag, start, end = tlv(0)
+        if outer_tag != 0x30 or end != len(data):
+            return False
+        version_tag, _, version_end = tlv(start)
+        if version_tag != 0x02:
+            return False
+        algorithm_tag, algorithm_start, algorithm_end = tlv(version_end)
+        if algorithm_tag != 0x30:
+            return False
+        oid_tag, oid_start, oid_end = tlv(algorithm_start)
+        return (
+            oid_tag == 0x06
+            and oid_end <= algorithm_end
+            and data[oid_start:oid_end] == bytes.fromhex("2a864886f70d01010a")
+        )
+    except (ValueError, IndexError, TypeError):
+        return False
 
 
 class StaticPrivateKeyAssertionProvider(JwtClientAssertionProvider):
@@ -46,6 +89,7 @@ class StaticPrivateKeyAssertionProvider(JwtClientAssertionProvider):
         self._scope: Optional[str] = None
 
     def _parse_key(self, pem: str):
+        self.rsa_pss_key = _is_rsa_pss_pkcs8(pem)
         try:
             key = PkiUtil.parse_private_key_from_pem(pem)
         except (ValueError, TypeError):
@@ -149,9 +193,7 @@ class StaticPrivateKeyAssertionProvider(JwtClientAssertionProvider):
                         ErrorCode.NOT_SUPPORTED_WEB_KEY.value, f"Unsupported EC curve: {curve.name}"
                     )
             else:
-                raise CredentialException(
-                    ErrorCode.NOT_SUPPORTED_WEB_KEY.value, f"Not supported web key: {type(key)}"
-                )
+                raise CredentialException(ErrorCode.NOT_SUPPORTED_WEB_KEY.value, f"Not supported web key: {type(key)}")
 
             # Sign with private key
             return jwt.encode(claims, key, algorithm=algorithm)

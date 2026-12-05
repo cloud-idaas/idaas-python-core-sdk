@@ -8,6 +8,7 @@ file operations, and other common utilities.
 from cloud_idaas.core.constants import TokenAuthnMethod
 from cloud_idaas.core.util._safe_text import safe_text as sanitize_diagnostic
 from cloud_idaas.core.util.browser_util import BrowserUtil
+from cloud_idaas.core.util.cloud_credential_util import CloudCredentialUtil
 from cloud_idaas.core.util.config_reader import ConfigReader
 from cloud_idaas.core.util.exception_analyzer import ExceptionAnalyzer
 from cloud_idaas.core.util.file_util import FileUtil
@@ -21,6 +22,7 @@ from cloud_idaas.core.util.string_util import StringUtil
 from cloud_idaas.core.util.validator_util import ValidatorUtil
 
 __all__ = [
+    "CloudCredentialUtil",
     "sanitize_diagnostic",
     "StringUtil",
     "JSONUtil",
