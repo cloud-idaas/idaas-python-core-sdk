@@ -127,7 +127,8 @@ class TestCachedResultSupplier(unittest.TestCase):
             with self.assertRaises(CacheException) as caught:
                 supplier.get()
 
-        self.assertIs(caught.exception.cause, failure)
+        self.assertIsNot(caught.exception.cause, failure)
+        self.assertIs(caught.exception.__cause__, caught.exception.cause)
         self.assertEqual([record.getMessage() for record in logs.records], ["Failed to refresh cache"])
 
     def test_allow_stale_value_behavior(self):

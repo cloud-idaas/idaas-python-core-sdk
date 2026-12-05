@@ -83,7 +83,56 @@ export CLOUD_IDAAS_CONFIG_PATH="/path/to/client-config.json"
 | openApiEndpoint | 可选，IDaaS 的 OpenAPI 地址，使用 OpenAPI 认证时使用。服务地址从 [云身份服务 (IDaaS EIAM)-阿里云OpenAPI开发者门户](https://api.aliyun.com/product/Eiam) 中获取。<br>若应用部署在阿里云 VPC 中，且与 IDaaS 实例在同一地域，则可以通过内网 VPC 地址访问，见阿里云 OpenAPI 开发者门户中的 VPC 地址。 |
 | developerApiEndpoint | 可选，IDaaS 的 DeveloperAPI 地址，获取托管到 IDaaS 的 RAM 角色的 STS Token 或凭据时使用。服务地址从 [云身份服务 (IDaaS EIAM)-阿里云OpenAPI开发者门户](https://api.aliyun.com/product/Eiam) 中获取。<br>若应用部署在阿里云 VPC 中，且与 IDaaS 实例在同一地域，则可以通过内网 VPC 地址访问，见阿里云 OpenAPI 开发者门户中的 VPC 地址。 |
 | authnConfiguration | `authnMethod` 必填。`identityType` 默认为 `CLIENT`。本地人员联邦选择 `HUMAN`，详见[人员联邦指南](docs/human-federation.md)。 |
-| httpConfiguration | `connectTimeout` 和 `readTimeout` 默认分别为 5000 和 10000 毫秒。`unsafeIgnoreSslCert` 默认 `false`，`HUMAN` 要求保持此值。User-Agent 配置见[迁移说明](docs/migration-0.0.7b0.md#http-与-user-agent)。 |
+| httpConfiguration | `connectTimeout` 和 `readTimeout` 默认分别为 5000 和 10000 毫秒。代理的配置见 [HTTPS 代理](#https-代理)。`unsafeIgnoreSslCert` 默认 `false`，`HUMAN` 要求保持此值。User-Agent 配置见[迁移说明](docs/migration-0.0.7b0.md#http-与-user-agent)。 |
+
+### HTTPS 代理
+
+Core 先检查客户端配置文件，再检查进程的代理环境变量。两处都未启用代理时，Core 直连。
+
+#### 在客户端配置文件中开启
+
+将下面的字段合并到现有 `client-config.json` 的 `httpConfiguration` 中。`useHttpsProxy` 使用 JSON 布尔值，`httpsProxy` 填写完整的代理 URL。
+
+```json
+{
+    "httpConfiguration": {
+        "useHttpsProxy": true,
+        "httpsProxy": "http://proxy.example.com:3128"
+    }
+}
+```
+
+文件开启代理时，SDK 使用文件中的代理地址。开启后若代理地址为空，则直连。
+
+#### 通过环境变量开启
+
+文件中的 `useHttpsProxy` 为 `false` 或省略时，SDK 在初始化时检查环境变量。可在配置文件中保留下面的默认写法：
+
+```json
+{
+    "httpConfiguration": {
+        "useHttpsProxy": false,
+        "httpsProxy": ""
+    }
+}
+```
+
+需要启用代理时，在 SDK 初始化前为应用进程设置以下变量。
+
+```bash
+export IDAAS_USE_HTTPS_PROXY=true
+export HTTPS_PROXY="http://proxy.example.com:3128"
+```
+
+当 `IDAAS_USE_HTTPS_PROXY` 未设置、为 `false` 或代理地址为空时，走直连。
+
+每个变量优先读取大写名称。对应的大写变量未设置时，分别回退到 `idaas_use_https_proxy` 和 `https_proxy`，并记录告警。旧配置在省略 `useHttpsProxy` 和 `httpsProxy` 时，仍可用 `useEnvProxy` 控制是否读取环境中的代理地址。
+
+Squid 等 HTTP CONNECT 代理的地址可以写成 `http://proxy.example.com:3128`。`http://` 表示应用和代理之间使用 HTTP 建立 CONNECT 隧道，隧道中的 IDaaS 请求仍使用 HTTPS。代理入口本身使用 TLS 时，填写 `https://` URL。HTTP 目标和实例元数据始终直连。
+
+Google Compute Engine 的 HTTPS 元数据地址 `metadata.google.internal`、`169.254.169.254` 和 `[fd20:ce::254]` 均走直连。
+
+自行创建的 `DefaultHttpClient` 使用完毕后，请调用 `close()`。关闭后会拒绝新请求，并在正在使用连接池的请求结束后清理直连池和代理池。可以重复调用 `close()`。
 
 ### authnMethod 字段值和 authnConfiguration 字段对应关系
 

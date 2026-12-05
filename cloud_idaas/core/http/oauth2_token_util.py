@@ -18,6 +18,7 @@ from cloud_idaas.core.http._diagnostics import call_external, request_secrets
 from cloud_idaas.core.http._token_exchange_methods import _TokenExchangeMethods
 from cloud_idaas.core.http.content_type import ContentType
 from cloud_idaas.core.http.default_http_client import HttpClientFactory
+from cloud_idaas.core.http.http_client import HttpClient
 from cloud_idaas.core.http.http_method import HttpMethod
 from cloud_idaas.core.http.http_request import Builder, HttpRequest
 from cloud_idaas.core.http.http_response import HttpResponse
@@ -58,7 +59,12 @@ class OAuth2TokenUtil(_TokenExchangeMethods):
 
     @classmethod
     def get_token_with_client_secret_basic(
-        cls, client_id: str, client_secret: str, token_endpoint: str, scope: str
+        cls,
+        client_id: str,
+        client_secret: str,
+        token_endpoint: str,
+        scope: str,
+        http_client: Optional[HttpClient] = None,
     ) -> IDaaSTokenResponse:
         """
         Get token using client_secret_basic authentication.
@@ -94,11 +100,16 @@ class OAuth2TokenUtil(_TokenExchangeMethods):
             .build()
         )
 
-        return cls._send_token_request(request)
+        return cls._send_token_request(request, http_client)
 
     @classmethod
     def get_token_with_client_secret_post(
-        cls, client_id: str, client_secret: str, token_endpoint: str, scope: str
+        cls,
+        client_id: str,
+        client_secret: str,
+        token_endpoint: str,
+        scope: str,
+        http_client: Optional[HttpClient] = None,
     ) -> IDaaSTokenResponse:
         """
         Get token using client_secret_post authentication.
@@ -118,13 +129,18 @@ class OAuth2TokenUtil(_TokenExchangeMethods):
             OAuth2Constants.GRANT_TYPE: [cls.DEFAULT_GRANT_TYPE],
             OAuth2Constants.SCOPE: [scope],
         }
-        return cls._post_token_endpoint(form_body, token_endpoint)
+        return (
+            cls._post_token_endpoint(form_body, token_endpoint)
+            if http_client is None
+            else cls._post_token_endpoint(form_body, token_endpoint, http_client=http_client)
+        )
 
     @classmethod
     def _post_token_endpoint(
         cls,
         form_body: dict,
         token_endpoint: str,
+        http_client: Optional[HttpClient] = None,
         *,
         timeout_seconds: Optional[float] = None,
     ) -> IDaaSTokenResponse:
@@ -151,10 +167,10 @@ class OAuth2TokenUtil(_TokenExchangeMethods):
         )
         request.timeout_seconds = timeout_seconds
 
-        return cls._send_token_request(request)
+        return cls._send_token_request(request, http_client)
 
     @classmethod
-    def _send_token_request(cls, request: HttpRequest) -> IDaaSTokenResponse:
+    def _send_token_request(cls, request: HttpRequest, http_client: Optional[HttpClient] = None) -> IDaaSTokenResponse:
         cls.validate_token_endpoint(request.url)
         form = request.form_body or {}
         if form.get(OAuth2Constants.CLIENT_ASSERTION_TYPE) == [ClientAssertionType.PRIVATE_CA_JWT_BEARER]:
@@ -163,7 +179,7 @@ class OAuth2TokenUtil(_TokenExchangeMethods):
                 (form.get(OAuth2Constants.X509_CERT_CHAINS) or [""])[0],
             )
         started = time.time()
-        response = HttpClientFactory.send(request)
+        response = HttpClientFactory.send(request, http_client)
         try:
             data = JSONUtil.parse_object(response.body or "", dict)
             if not isinstance(data, dict):
@@ -182,7 +198,12 @@ class OAuth2TokenUtil(_TokenExchangeMethods):
 
     @classmethod
     def get_token_with_client_assertion(
-        cls, client_id: str, client_assertion: str, token_endpoint: str, scope: str
+        cls,
+        client_id: str,
+        client_assertion: str,
+        token_endpoint: str,
+        scope: str,
+        http_client: Optional[HttpClient] = None,
     ) -> IDaaSTokenResponse:
         """
         Get token using client assertion (JWT).
@@ -203,7 +224,11 @@ class OAuth2TokenUtil(_TokenExchangeMethods):
             OAuth2Constants.GRANT_TYPE: [cls.DEFAULT_GRANT_TYPE],
             OAuth2Constants.SCOPE: [scope],
         }
-        return cls._post_token_endpoint(form_body, token_endpoint)
+        return (
+            cls._post_token_endpoint(form_body, token_endpoint)
+            if http_client is None
+            else cls._post_token_endpoint(form_body, token_endpoint, http_client=http_client)
+        )
 
     @classmethod
     def get_token_with_pca(
@@ -215,6 +240,7 @@ class OAuth2TokenUtil(_TokenExchangeMethods):
         client_assertion: str,
         token_endpoint: str,
         scope: str,
+        http_client: Optional[HttpClient] = None,
     ) -> IDaaSTokenResponse:
         """
         Get token using PCA (Private Certificate Authority) authentication.
@@ -241,7 +267,11 @@ class OAuth2TokenUtil(_TokenExchangeMethods):
             OAuth2Constants.GRANT_TYPE: [cls.DEFAULT_GRANT_TYPE],
             OAuth2Constants.SCOPE: [scope],
         }
-        return cls._post_token_endpoint(form_body, token_endpoint)
+        return (
+            cls._post_token_endpoint(form_body, token_endpoint)
+            if http_client is None
+            else cls._post_token_endpoint(form_body, token_endpoint, http_client=http_client)
+        )
 
     @classmethod
     def get_token_with_pkcs7_attested_document(
@@ -251,6 +281,7 @@ class OAuth2TokenUtil(_TokenExchangeMethods):
         pkcs7_attested_document: str,
         token_endpoint: str,
         scope: str,
+        http_client: Optional[HttpClient] = None,
     ) -> IDaaSTokenResponse:
         """
         Get token using PKCS7 attested document.
@@ -273,16 +304,18 @@ class OAuth2TokenUtil(_TokenExchangeMethods):
             OAuth2Constants.GRANT_TYPE: [cls.DEFAULT_GRANT_TYPE],
             OAuth2Constants.SCOPE: [scope],
         }
-        return cls._post_token_endpoint(form_body, token_endpoint)
+        return (
+            cls._post_token_endpoint(form_body, token_endpoint)
+            if http_client is None
+            else cls._post_token_endpoint(form_body, token_endpoint, http_client=http_client)
+        )
 
     @classmethod
     def get_token_with_plugin(cls, plugin_name: str, scope: str) -> IDaaSTokenResponse:
         """Obtain and validate a token from the named plugin for the requested scope."""
         plugin_credential_provider = PluginCredentialProviderUtil.get_plugin_credential_provider(plugin_name)
         started = time.time()
-        result = call_external(
-            lambda: plugin_credential_provider.get_idaas_credential(scope), origin="plugin"
-        )
+        result = call_external(lambda: plugin_credential_provider.get_idaas_credential(scope), origin="plugin")
         if not isinstance(result, IDaaSTokenResponse):
             raise CredentialException("InvalidTokenResponse", "Plugin must return IDaaSTokenResponse")
         return result.validate_at_delivery(started)
@@ -295,6 +328,7 @@ class OAuth2TokenUtil(_TokenExchangeMethods):
         oidc_token: str,
         token_endpoint: str,
         scope: str,
+        http_client: Optional[HttpClient] = None,
     ) -> IDaaSTokenResponse:
         """
         Get token using OIDC federated credential.
@@ -317,7 +351,11 @@ class OAuth2TokenUtil(_TokenExchangeMethods):
             OAuth2Constants.GRANT_TYPE: [cls.DEFAULT_GRANT_TYPE],
             OAuth2Constants.SCOPE: [scope],
         }
-        return cls._post_token_endpoint(form_body, token_endpoint)
+        return (
+            cls._post_token_endpoint(form_body, token_endpoint)
+            if http_client is None
+            else cls._post_token_endpoint(form_body, token_endpoint, http_client=http_client)
+        )
 
     @classmethod
     def get_device_code(
@@ -399,8 +437,11 @@ class OAuth2TokenUtil(_TokenExchangeMethods):
                 return cls._post_token_endpoint(form_body, token_endpoint, timeout_seconds=timeout_seconds)
             return cls._post_token_endpoint(form_body, token_endpoint)
         except ClientException as error:
-            if (not raise_polling_errors and (error.status_code is None or error.status_code == 400)
-                    and error.error_code in (cls.AUTHORIZATION_PENDING, cls.SLOW_DOWN)):
+            if (
+                not raise_polling_errors
+                and (error.status_code is None or error.status_code == 400)
+                and error.error_code in (cls.AUTHORIZATION_PENDING, cls.SLOW_DOWN)
+            ):
                 return None
             raise
 

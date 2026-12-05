@@ -5,8 +5,8 @@ This module provides an abstract base class for credential providers
 that support automatic credential refresh.
 """
 
-from datetime import timedelta
-from typing import Generic, Optional, TypeVar
+from datetime import datetime, timedelta
+from typing import Callable, Generic, Optional, TypeVar
 
 from cloud_idaas.core.cache.cached_result_supplier import CachedResultSupplier
 from cloud_idaas.core.cache.prefetch_strategy import PrefetchStrategy
@@ -31,6 +31,7 @@ class AbstractRefreshedCredentialProvider(Generic[T]):
         self,
         async_credential_update_enabled: bool = True,
         stale_value_behavior: StaleValueBehavior = StaleValueBehavior.LENIENT,
+        clock: Optional[Callable[[], datetime]] = None,
         *,
         share_refresh: bool = False,
         shared_refresh_wait: Optional[timedelta] = None,
@@ -59,6 +60,7 @@ class AbstractRefreshedCredentialProvider(Generic[T]):
             value_supplier=self._refresh_credential,
             prefetch_strategy=prefetch_strategy,
             stale_value_behavior=stale_value_behavior,
+            clock=clock,
             share_refresh=share_refresh,
             shared_refresh_wait=shared_refresh_wait,
         )

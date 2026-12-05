@@ -3,14 +3,37 @@ Unit tests for IDaaSMachineCredentialProvider
 """
 
 import os
+from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
 
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
 
 from cloud_idaas.core import CredentialException, IDaaSTokenResponse, StaleValueBehavior, TokenAuthnMethod
 from cloud_idaas.core.implementation.idaas_machine_credential_provider import (
     IDaaSMachineCredentialProvider,
 )
+
+
+def _intermediate_certificate():
+    issuer_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    intermediate_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    now = datetime.now(timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test-intermediate")]))
+        .issuer_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test-root")]))
+        .public_key(intermediate_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=1))
+        .not_valid_after(now + timedelta(hours=1))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(issuer_key, hashes.SHA256())
+    )
+    return cert.public_bytes(serialization.Encoding.PEM).decode()
 
 
 class TestIDaaSMachineCredentialProvider:
@@ -296,7 +319,7 @@ class TestIDaaSMachineCredentialProvider:
             authn_method=TokenAuthnMethod.PCA,
             application_federated_credential_name="test_fed_credential",
             client_x509_certificate="test_cert",
-            x509_cert_chains="test_chains",
+            x509_cert_chains=_intermediate_certificate(),
             client_assertion_provider=mock_assertion_provider,
         )
 
@@ -327,7 +350,7 @@ class TestIDaaSMachineCredentialProvider:
             client_x509_certificate="test_cert",
         )
 
-        with pytest.raises(ValueError, match="x509CertChains is blank"):
+        with pytest.raises(ValueError, match="x509CertChains"):
             provider._get_token_from_idaas()
 
     def test_get_token_with_unsupported_authn_method_raises_exception(self):

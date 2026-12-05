@@ -1,3 +1,44 @@
+# Changelog
+
+## Unreleased
+
+### Prepared version
+
+- Prepare 0.0.8b0 with Token HTTP timeout propagation and opt-in HTTPS proxy routing, including HTTP CONNECT proxies.
+
+### Added
+
+- Configure HTTPS proxy routing from the client configuration file, with fallback to `IDAAS_USE_HTTPS_PROXY` and `HTTPS_PROXY` when the file does not enable the proxy. Use lowercase aliases with a warning when the corresponding uppercase variables are absent.
+- Remove configurable proxy bypass lists. Instance metadata continues to use direct connections.
+- Let SDK adapters reuse the active HTTPS proxy settings for their own HTTP clients.
+
+- Share pure endpoint and cloud STS validation through `CloudCredentialUtil`, with complete credential and optional raw-response validation paths.
+- Bind optional hard expiration to each `RefreshResult` while preserving the existing three-argument constructor and unbounded cache behavior.
+- Expose Token response `scope` and optional machine-provider clocks and caller-owned HTTP transports for non-plugin Token requests.
+- Validate PCA intermediate certificate chains and RSA algorithms for private-key JWT assertions before sending requests.
+
+### Fixed
+
+- Report DNS failures as `DnsResolutionError`, refused connections as `ConnectionRefused`, other direct connection failures as `ConnectError`, and proxy connection failures as `ProxyConnectError`. Keep `ConnectTimeOut` for direct connection timeouts.
+- Classify TLS and non-connection proxy failures as `TlsError` and `ProxyError`, preserving fixed messages and detached safe causes through credential caches without retrying TLS or CONNECT negotiation failures.
+
+- Preserve classified connection, read-timeout and HTTP failures through cache exceptions with detached, safe cause chains.
+
+- Refuse hard-expired cache entries after lock timeout and at the public return boundary; preserve valid cache entries when prefetch fails.
+- Validate exchanged token responses by requested token type and calculate token lifetime from request start and the earliest supplied deadline.
+- Hide token values in credential representations and discard sensitive transport causes and contexts from HTTP exceptions.
+- Align formatting checks with the project 120-column setting, require coverage before publishing, and exclude OpenSpec and development materials from distributions.
+- Distinguish missing `expires_at` from explicit invalid false/zero/empty/null values while preserving the public model default.
+- Remove the duplicate Basic client ID form field and reject empty ECS metadata, invalid OIDC sources, and malformed or expired Token responses.
+- Refresh within the prefetch window, keep jitter inside the stated stale deadline, and prevent public providers from returning expired Tokens.
+- Distinguish HTTP connection and read timeouts and avoid misleading initialization-success logs when file-based prewarming fails.
+
+### Compatibility
+
+- Stricter input and Token response validation can reject inputs previously accepted by the beta SDK.
+- Existing constructor arguments remain valid. Optional clocks use production time when omitted; closing a provider does not close its injected HTTP client.
+- Existing scope requirements and object/file initialization timing remain unchanged.
+
 # 0.0.7b0（候选）
 
 - 人员联邦支持设备授权、交互提示回调和私有会话缓存。刷新令牌轮换时可恢复写盘，并保护其他进程更新的会话。

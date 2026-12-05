@@ -83,7 +83,56 @@ Configuration file example:
 | openApiEndpoint | Optional, IDaaS OpenAPI address, used when using OpenAPI authentication. Service address can be obtained from [IDaaS EIAM - Alibaba Cloud OpenAPI Developer Portal](https://api.aliyun.com/product/Eiam). <br>If the application is deployed in Alibaba Cloud VPC and in the same region as the IDaaS instance, it can be accessed via intranet VPC address, see VPC address in Alibaba Cloud OpenAPI Developer Portal. |
 | developerApiEndpoint | Optional, IDaaS DeveloperAPI address, used when obtaining STS Token or credentials of RAM roles hosted in IDaaS. Service address can be obtained from [IDaaS EIAM - Alibaba Cloud OpenAPI Developer Portal](https://api.aliyun.com/product/Eiam). <br>If the application is deployed in Alibaba Cloud VPC and in the same region as the IDaaS instance, it can be accessed via intranet VPC address, see VPC address in Alibaba Cloud OpenAPI Developer Portal. |
 | authnConfiguration | `authnMethod` is required. `identityType` defaults to `CLIENT`. For local development with a human identity, select `HUMAN`. See the [human federation guide](docs/human-federation.md). |
-| httpConfiguration | `connectTimeout` and `readTimeout` default to 5000 and 10000 milliseconds respectively. `unsafeIgnoreSslCert` defaults to `false` and must stay `false` for `HUMAN`. See the [User-Agent settings](docs/migration-0.0.7b0.md#http-与-user-agent) (Chinese). |
+| httpConfiguration | `connectTimeout` and `readTimeout` default to 5000 and 10000 milliseconds respectively. See [HTTPS proxy](#https-proxy) for proxy configuration. `unsafeIgnoreSslCert` defaults to `false` and must stay `false` for `HUMAN`. See the [User-Agent settings](docs/migration-0.0.7b0.md#http-与-user-agent) (Chinese). |
+
+### HTTPS proxy
+
+Core checks the client configuration file first, then the process environment. It connects directly when neither enables a proxy.
+
+#### Enable the proxy in the client configuration file
+
+Merge these fields into `httpConfiguration` in your existing `client-config.json`. Use a JSON boolean for `useHttpsProxy` and a full proxy URL for `httpsProxy`.
+
+```json
+{
+    "httpConfiguration": {
+        "useHttpsProxy": true,
+        "httpsProxy": "http://proxy.example.com:3128"
+    }
+}
+```
+
+When the file enables the proxy, the SDK uses the proxy address from the file. If the file enables the proxy with an empty address, the SDK connects directly.
+
+#### Enable the proxy with environment variables
+
+If the file sets `useHttpsProxy` to `false` or omits it, the SDK checks the environment at initialization. You can keep the following defaults in the file.
+
+```json
+{
+    "httpConfiguration": {
+        "useHttpsProxy": false,
+        "httpsProxy": ""
+    }
+}
+```
+
+To enable the proxy, set the following variables in the application's environment before initializing the SDK.
+
+```bash
+export IDAAS_USE_HTTPS_PROXY=true
+export HTTPS_PROXY="http://proxy.example.com:3128"
+```
+
+Core connects directly if `IDAAS_USE_HTTPS_PROXY` is unset or `false`, or if the proxy address is empty.
+
+For each variable, Core reads the uppercase name first. If it is absent, Core falls back to `idaas_use_https_proxy` or `https_proxy`, respectively, and logs a warning. When `useHttpsProxy` and `httpsProxy` are omitted, the legacy `useEnvProxy` switch can still control whether the SDK reads the proxy address from the environment.
+
+For an HTTP CONNECT proxy such as Squid, use a URL such as `http://proxy.example.com:3128`. The application uses HTTP to establish the CONNECT tunnel, then sends the IDaaS request over HTTPS inside it. Use an `https://` URL if the proxy listener itself uses TLS. HTTP destinations and instance metadata always use direct connections.
+
+Google Compute Engine HTTPS metadata requests go directly to `metadata.google.internal`, `169.254.169.254`, or `[fd20:ce::254]`.
+
+Call `close()` on a `DefaultHttpClient` you create when you are done with it. Closing rejects new requests and clears the client's direct and proxy connection pools once in-flight pooled requests finish. Calling `close()` more than once is safe.
 
 ### authnMethod Field Values and authnConfiguration Field Mapping
 

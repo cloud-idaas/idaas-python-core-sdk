@@ -3,28 +3,35 @@ IDaaS Python SDK - Default HTTP Client Implementation
 """
 
 import os
-import socket
 import ssl
 import threading
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 from urllib.parse import urlencode
 
 import urllib3
 
 from cloud_idaas.core.config.http_configuration import HttpConfiguration
-from cloud_idaas.core.constants import ErrorCode, HttpConstants
+from cloud_idaas.core.constants import HttpConstants
 from cloud_idaas.core.domain import ErrResponse
-from cloud_idaas.core.exceptions import ClientException, ConfigException, HttpException, IDaaSException, ServerException
+from cloud_idaas.core.exceptions import (
+    ClientException,
+    ConfigException,
+    CredentialException,
+    HttpException,
+    IDaaSException,
+    ServerException,
+)
 from cloud_idaas.core.http._deadline_request import cancellation_event, interruptible_send, request_with_deadline
-from cloud_idaas.core.http._diagnostics import _CERTIFICATE_ERROR, _public_http_error, call_external, request_secrets
+from cloud_idaas.core.http._diagnostics import _public_http_error, call_external, request_secrets
+from cloud_idaas.core.http._environment_proxy import resolve_proxies, select_proxy
+from cloud_idaas.core.http._transport_errors import transport_failure
 from cloud_idaas.core.http.content_type import ContentType
 from cloud_idaas.core.http.http_client import HttpClient, _HttpTransport
 from cloud_idaas.core.http.http_request import HttpRequest
 from cloud_idaas.core.http.http_response import HttpResponse
-from cloud_idaas.core.util._safe_text import safe_text
 from cloud_idaas.core.util.json_util import JSONUtil
 
 
@@ -75,14 +82,25 @@ class DefaultHttpClient(HttpClient):
     Default HTTP client implementation using urllib3.
     """
 
-    def __init__(self, connect_timeout: int = 5000, read_timeout: int = 10000, unsafe_ignore_ssl_cert: bool = False):
+    def __init__(
+        self,
+        connect_timeout: int = 5000,
+        read_timeout: int = 10000,
+        unsafe_ignore_ssl_cert: bool = False,
+        *,
+        use_env_proxy: Optional[bool] = None,
+        proxy_configuration: Optional[HttpConfiguration] = None,
+    ):
         """
         Initialize the HTTP client.
 
         Args:
             connect_timeout: Connect timeout in milliseconds.
             read_timeout: Read timeout in milliseconds.
+            proxy_configuration: HTTPS proxy settings shared with another IDaaS client.
         """
+        if use_env_proxy is not None and type(use_env_proxy) is not bool:
+            raise ValueError("use_env_proxy must be a boolean.")
         if type(unsafe_ignore_ssl_cert) is not bool:
             raise ConfigException("InvalidHttpConfiguration", "TLS switch must be boolean")
         for timeout in (connect_timeout, read_timeout):
@@ -105,6 +123,56 @@ class DefaultHttpClient(HttpClient):
 
         self._pool_options = pool_kwargs
         self._http = urllib3.PoolManager(**pool_kwargs)
+        self._proxies = resolve_proxies(proxy_configuration, use_env_proxy)
+        self._proxy_clients: dict[str, urllib3.ProxyManager] = {}
+        self._pool_lock = threading.RLock()
+        self._closed = False
+        self._active_requests = 0
+
+    @classmethod
+    def _from_configuration(cls, configuration: HttpConfiguration) -> "DefaultHttpClient":
+        return cls(
+            configuration.connect_timeout,
+            configuration.read_timeout,
+            configuration.unsafe_ignore_ssl_cert,
+            proxy_configuration=configuration,
+        )
+
+    def _get_http(self, url: str):
+        with self._pool_lock:
+            if self._closed:
+                raise ConfigException("HttpClientClosed", "HTTP client is closed")
+            return select_proxy(
+                url, self._proxies, self._proxy_clients, self._pool_lock, self._pool_options, self._http
+            )
+
+    def close(self) -> None:
+        """Reject new requests and clear owned pools when active requests finish."""
+        with self._pool_lock:
+            if self._closed:
+                return
+            self._closed = True
+            if not self._active_requests:
+                self._clear_pools()
+
+    def _clear_pools(self) -> None:
+        self._http.clear()
+        for proxy in self._proxy_clients.values():
+            proxy.clear()
+        self._proxy_clients.clear()
+
+    @contextmanager
+    def _borrow_pool(self, url: str) -> Iterator[urllib3.PoolManager]:
+        with self._pool_lock:
+            pool = self._get_http(url)
+            self._active_requests += 1
+        try:
+            yield pool
+        finally:
+            with self._pool_lock:
+                self._active_requests -= 1
+                if self._closed and not self._active_requests:
+                    self._clear_pools()
 
     def send(self, request: HttpRequest) -> HttpResponse:
         """
@@ -125,43 +193,36 @@ class DefaultHttpClient(HttpClient):
         try:
             method = request.method.value if request.method else "GET"
             options: dict[str, Any] = {"headers": headers, "body": body, "redirect": False}
-            if request.timeout_seconds is not None:
-                options["timeout"] = urllib3.Timeout(
-                    total=request.timeout_seconds, connect=self._connect_timeout, read=self._read_timeout
-                )
-                response = request_with_deadline(
-                    self._pool_options, request.timeout_seconds, method, url, **options
-                )
-            else:
-                response = self._http.request(method=method, url=url, **options)
+            with self._borrow_pool(url) as client:
+                if request.timeout_seconds is not None:
+                    options["timeout"] = urllib3.Timeout(
+                        total=request.timeout_seconds, connect=self._connect_timeout, read=self._read_timeout
+                    )
+                    response = request_with_deadline(
+                        self._pool_options,
+                        request.timeout_seconds,
+                        method,
+                        url,
+                        manager_factory=lambda: self._new_request_manager(client),
+                        **options,
+                    )
+                else:
+                    response = client.request(method=method, url=url, **options)
 
             return self._handle_response(response, request)
 
-        except urllib3.exceptions.ConnectTimeoutError as exc:
-            failure: IDaaSException = ClientException(
-                ErrorCode.CONNECT_TIME_OUT.value, self._network_message("Connect timeout", exc, request)
-            )
-        except (urllib3.exceptions.TimeoutError, socket.timeout) as exc:
-            failure = ServerException(
-                ErrorCode.READ_TIME_OUT.value, self._network_message("Read timeout", exc, request)
-            )
-        except urllib3.exceptions.SSLError as exc:
-            certificate_error = exc.args and isinstance(exc.args[0], ssl.SSLCertVerificationError)
-            summary = _CERTIFICATE_ERROR if certificate_error else "TLS connection failed"
-            failure = HttpException(self._network_message(summary, exc, request))
         except IDaaSException:
             raise
-        except Exception as exc:
-            failure = HttpException(self._network_message("HTTP request failed", exc, request))
-        raise failure
+        except Exception as error:
+            failure = transport_failure(error)
+        # Raise outside the handler to detach raw transport context.
+        raise failure from None
 
-    @staticmethod
-    def _network_message(summary: str, error: Exception, request: HttpRequest) -> str:
-        detail = error.args[0] if error.args else None
-        if isinstance(detail, ssl.SSLCertVerificationError):
-            detail = getattr(detail, "verify_message", None)
-        reason = safe_text(detail, request_secrets(request))
-        return f"{summary}: {reason}" if reason else summary
+    def _new_request_manager(self, client: urllib3.PoolManager) -> urllib3.PoolManager:
+        """Create an isolated transport using the route selected when the request was admitted."""
+        if isinstance(client, urllib3.ProxyManager) and client.proxy is not None:
+            return urllib3.ProxyManager(client.proxy.url, proxy_headers=client.proxy_headers, **self._pool_options)
+        return urllib3.PoolManager(**self._pool_options)
 
     def _build_headers(self, request: HttpRequest) -> dict[str, str]:
         """
@@ -229,11 +290,22 @@ class DefaultHttpClient(HttpClient):
             HttpResponse.
 
         Raises:
+            CredentialException: For successful responses with an invalid encoding.
             ClientException: For 4xx errors.
             ServerException: For 5xx errors.
         """
         status_code = response.status
-        body = response.data.decode("utf-8", errors="replace") if response.data else ""
+        try:
+            body = response.data.decode("utf-8") if response.data else ""
+        except UnicodeDecodeError:
+            body = None
+        if body is None:
+            if 200 <= status_code < 300:
+                failure = CredentialException("InvalidResponseEncoding", "Invalid HTTP response encoding")
+                failure.status_code = status_code
+                raise failure
+            category = ServerException if status_code >= 500 else ClientException
+            raise category(str(status_code), "Invalid HTTP response encoding", status_code=status_code)
 
         headers = getattr(response, "headers", None)
         if 200 <= status_code < 300:
@@ -259,8 +331,18 @@ class DefaultHttpClient(HttpClient):
         )
         return _public_http_error(
             ClientException if status < 500 else ServerException,
-            error.error, request_id, status, error.error_description, secrets,
+            error.error,
+            request_id,
+            status,
+            error.error_description,
+            secrets,
         )
+
+
+class _HttpRequestContext(NamedTuple):
+    transport: _HttpTransport
+    user_agent: str
+    configuration: Optional[HttpConfiguration]
 
 
 class HttpClientFactory:
@@ -272,29 +354,30 @@ class HttpClientFactory:
     _custom_client: Optional[_HttpTransport] = None
     _configuration: Optional[HttpConfiguration] = None
     _lock = threading.RLock()
-    _request_context: ContextVar[Optional[tuple[_HttpTransport, str]]] = ContextVar(
-        "idaas_http_request_context", default=None
-    )
+    _request_context: ContextVar[Optional[_HttpRequestContext]] = ContextVar("idaas_http_request_context", default=None)
 
     @classmethod
-    def _capture_context(cls, *, require_verified_tls=False):
+    def _capture_context(
+        cls, *, http_client: Optional[_HttpTransport] = None, require_verified_tls=False
+    ) -> _HttpRequestContext:
         with cls._lock:
-            transport = cls.get_default_http_client()
+            transport = http_client if http_client is not None else cls.get_default_http_client()
             if require_verified_tls:
                 cls._require_verified_tls(transport)
-            return transport, cls.get_user_agent()
+            context = cls._request_context.get()
+            configuration = context.configuration if context is not None else cls._configuration
+            return _HttpRequestContext(transport, cls.get_user_agent(), configuration)
 
     @classmethod
-    def _configuration_context(cls, configuration: Optional[HttpConfiguration]) -> tuple[_HttpTransport, str]:
+    def _configuration_context(cls, configuration: Optional[HttpConfiguration]) -> _HttpRequestContext:
         """Prepare a transport for warmup without changing other threads' defaults."""
         from cloud_idaas.core.config.user_agent_config import UserAgentConfig
 
         with cls._lock:
             transport = cls._custom_client
         if transport is None:
-            cfg = configuration or HttpConfiguration()
-            transport = DefaultHttpClient(cfg.connect_timeout, cfg.read_timeout, cfg.unsafe_ignore_ssl_cert)
-        return transport, UserAgentConfig.get_user_agent_message(configuration)
+            transport = DefaultHttpClient._from_configuration(configuration) if configuration else DefaultHttpClient()
+        return _HttpRequestContext(transport, UserAgentConfig.get_user_agent_message(configuration), configuration)
 
     @classmethod
     @contextmanager
@@ -349,16 +432,19 @@ class HttpClientFactory:
             cls._singleton_client = None
 
     @classmethod
-    def get_user_agent(cls) -> str:
-        """Return the User-Agent for the active request context or configuration."""
+    def get_user_agent(cls, *, components: Iterable[tuple[str, str]] = ()) -> str:
+        """Build the User-Agent for the active configuration, including optional SDK components."""
         from cloud_idaas.core.config.user_agent_config import UserAgentConfig
 
         context = cls._request_context.get()
         if context is not None:
-            return context[1]
-        with cls._lock:
-            configuration = cls._configuration
-        return UserAgentConfig.get_user_agent_message(configuration)
+            if not components:
+                return context.user_agent
+            configuration = context.configuration
+        else:
+            with cls._lock:
+                configuration = cls._configuration
+        return UserAgentConfig.get_user_agent_message(configuration, components=components)
 
     @classmethod
     def prepare_request(cls, request: HttpRequest) -> HttpRequest:
@@ -414,18 +500,30 @@ class HttpClientFactory:
         """
         context = cls._request_context.get()
         if context is not None:
-            return context[0]
+            return context.transport
         with cls._lock:
             if cls._custom_client is not None:
                 return cls._custom_client
             if cls._singleton_client is None:
                 config = cls._configuration
-                cls._singleton_client = DefaultHttpClient(
-                    config.connect_timeout if config else connect_timeout,
-                    config.read_timeout if config else read_timeout,
-                    config.unsafe_ignore_ssl_cert if config else False,
+                cls._singleton_client = (
+                    DefaultHttpClient._from_configuration(config)
+                    if config is not None
+                    else DefaultHttpClient(connect_timeout, read_timeout)
                 )
             return cls._singleton_client
+
+    @classmethod
+    def get_proxy_configuration(cls) -> Optional[HttpConfiguration]:
+        """Copy the active HTTPS routing settings for a client that shares the Core configuration."""
+        with cls._lock:
+            client = cls.get_default_http_client()
+            if not isinstance(client, DefaultHttpClient):
+                return HttpConfiguration.copy(cls._configuration)
+            configuration = HttpConfiguration()
+            configuration.https_proxy = client._proxies.get("https")
+            configuration.use_https_proxy = bool(configuration.https_proxy)
+            return configuration
 
     @classmethod
     def reset(cls) -> None:

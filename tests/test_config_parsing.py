@@ -37,10 +37,10 @@ def test_idaas_client_config_from_dict():
     print("Testing IDaaSClientConfig.from_dict with camelCase keys...")
 
     config_data = {
-        "idaasInstanceId": "idaas_xzzcg5t3eip7e7uf4tnobb7jm4",
-        "clientId": "app_nfznxxhyvf2l7qhx752e6pcbze",
-        "issuer": "https://nr3ks4cn.dev.aliyunidaas.com/api/v2/iauths_system/oauth2",
-        "tokenEndpoint": "https://nr3ks4cn.dev.aliyunidaas.com/api/v2/iauths_system/oauth2/token",
+        "idaasInstanceId": "idaas_example_instance",
+        "clientId": "app_example_client",
+        "issuer": "https://idaas.example.com/api/v2/iauths_system/oauth2",
+        "tokenEndpoint": "https://idaas.example.com/api/v2/iauths_system/oauth2/token",
         "scope": "urn:cloud:idaas:pam|cloud_account_role:obtain_access_credential",
         "developerApiEndpoint": "eiam-developerapi.cn-hangzhou.aliyuncs.com",
         "authnConfiguration": {
@@ -48,29 +48,33 @@ def test_idaas_client_config_from_dict():
             "authnMethod": "CLIENT_SECRET_POST",
             "clientSecretEnvVarName": "IDAAS_CLIENT_SECRET",
         },
-        "httpConfiguration": {"connectTimeout": 5000, "readTimeout": 10000, "unsafeIgnoreSslCert": False},
+        "httpConfiguration": {
+            "connectTimeout": 5000,
+            "readTimeout": 10000,
+            "unsafeIgnoreSslCert": False,
+        },
     }
 
     config = IDaaSClientConfig.from_dict(config_data)
 
-    assert config.idaas_instance_id == "idaas_xzzcg5t3eip7e7uf4tnobb7jm4", "Failed: idaas_instance_id"
-    assert config.client_id == "app_nfznxxhyvf2l7qhx752e6pcbze", "Failed: client_id"
-    assert config.issuer == "https://nr3ks4cn.dev.aliyunidaas.com/api/v2/iauths_system/oauth2", "Failed: issuer"
-    assert config.token_endpoint == "https://nr3ks4cn.dev.aliyunidaas.com/api/v2/iauths_system/oauth2/token", (
-        "Failed: token_endpoint"
-    )
+    assert config.idaas_instance_id == "idaas_example_instance", "Failed: idaas_instance_id"
+    assert config.client_id == "app_example_client", "Failed: client_id"
+    assert config.issuer == "https://idaas.example.com/api/v2/iauths_system/oauth2", "Failed: issuer"
+    assert (
+        config.token_endpoint == "https://idaas.example.com/api/v2/iauths_system/oauth2/token"
+    ), "Failed: token_endpoint"
     assert config.scope == "urn:cloud:idaas:pam|cloud_account_role:obtain_access_credential", "Failed: scope"
-    assert config.developer_api_endpoint == "eiam-developerapi.cn-hangzhou.aliyuncs.com", (
-        "Failed: developer_api_endpoint"
-    )
+    assert (
+        config.developer_api_endpoint == "eiam-developerapi.cn-hangzhou.aliyuncs.com"
+    ), "Failed: developer_api_endpoint"
 
     # Check authn configuration
     assert config.authn_configuration is not None, "Failed: authn_configuration is None"
     assert config.authn_configuration.identity_type.value == "CLIENT", "Failed: identity_type"
     assert config.authn_configuration.authn_method.value == "CLIENT_SECRET_POST", "Failed: authn_method"
-    assert config.authn_configuration.client_secret_env_var_name == "IDAAS_CLIENT_SECRET", (
-        "Failed: client_secret_env_var_name"
-    )
+    assert (
+        config.authn_configuration.client_secret_env_var_name == "IDAAS_CLIENT_SECRET"
+    ), "Failed: client_secret_env_var_name"
 
     # Check http configuration
     assert config.http_configuration is not None, "Failed: http_configuration is None"

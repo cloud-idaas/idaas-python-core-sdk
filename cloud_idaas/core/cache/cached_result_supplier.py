@@ -254,8 +254,10 @@ class CachedResultSupplier(Generic[T]):
             # Double-check if refresh is still needed
             if prefetched is not None and self._cached_value is not prefetched:
                 return
-            if self._cached_value is not None and self._cached_value is not observed and not self._is_expired(
-                self._cached_value
+            if (
+                self._cached_value is not None
+                and self._cached_value is not observed
+                and not self._is_expired(self._cached_value)
             ):
                 return
             if not self._cache_is_stale(self._cached_value) and not (
@@ -264,6 +266,7 @@ class CachedResultSupplier(Generic[T]):
                 return
 
             # Execute the actual refresh logic
+            fetch_failure = None
             try:
                 self._ensure_open()
                 refreshed_value = self._value_supplier()
@@ -274,26 +277,33 @@ class CachedResultSupplier(Generic[T]):
                 raise
             except Exception as e:
                 self._ensure_open()
-                if prefetched is not None:
-                    with self._state_lock:
-                        self._ensure_open()
-                        self._prefetch_handled_value = self._cached_value
-                    synchronous = isinstance(self._expiration_prefetch_strategy, OneCallerBlocksPrefetchStrategy)
-                    if (
-                        prefetched.expires_at is not None
-                        and (prefetched._proportional_refresh or synchronous)
-                        and not self._cache_is_stale(self._cached_value)
-                    ):
-                        logger.info(
-                            "Credential prefetch failed, using the current value",
-                            extra={"event": "credential_refresh_fallback"},
-                        )
-                        return
+                if self._retain_prefetched_value(prefetched):
+                    return
                 # Handle refresh failure
-                self._handle_fetch_failure(e)
+                fetch_failure = e
+            if fetch_failure is not None:
+                self._handle_fetch_failure(fetch_failure)
         finally:
             if lock_acquired:
                 self._refresh_lock.release()
+
+    def _retain_prefetched_value(self, prefetched: Optional[RefreshResult[T]]) -> bool:
+        if prefetched is None:
+            return False
+        with self._state_lock:
+            self._ensure_open()
+            self._prefetch_handled_value = self._cached_value
+        synchronous = isinstance(self._expiration_prefetch_strategy, OneCallerBlocksPrefetchStrategy)
+        if (
+            prefetched.expires_at is not None
+            and (prefetched._proportional_refresh or synchronous)
+            and not self._cache_is_stale(self._cached_value)
+        ):
+            logger.info(
+                "Credential prefetch failed, using the current value", extra={"event": "credential_refresh_fallback"}
+            )
+            return True
+        return False
 
     def _handle_fetched_success(self, refreshed_value: RefreshResult[T]) -> None:
         """
@@ -353,9 +363,25 @@ class CachedResultSupplier(Generic[T]):
             logger.warning("Failed to refresh cache", extra={"event": "credential_refresh_failed"})
             if isinstance(exception, _DeviceAuthorizationInteractionRequired):
                 raise exception
-            if expired:
-                raise CacheException("ExpiredCredential", "Cached credential has expired", cause=exception)
-            raise CacheException(cause=exception)
+            from cloud_idaas.core.http._diagnostics import read_credential_source
+
+            def failed():
+                raise exception
+
+            try:
+                read_credential_source(failed)
+            except Exception as safe:
+                cause = safe
+            cause.__traceback__ = None
+            failure = CacheException(
+                "ExpiredCredential" if expired else getattr(cause, "error_code", None),
+                "Cached credential has expired" if expired else "Credential cache refresh failed",
+                cause=cause,
+            )
+            failure.request_id = getattr(cause, "request_id", None)
+            failure.status_code = getattr(cause, "status_code", None)
+            failure.cached_credential_expired = expired
+            raise failure from cause
 
         logger.info("Failed to refresh cache, using the old value", extra={"event": "credential_refresh_fallback"})
 

@@ -28,9 +28,7 @@ def cancellation_event() -> Optional[threading.Event]:
     return _cancel.get()
 
 
-def _wait(
-    future: Future[T], deadline: Optional[float], cancelled: Optional[threading.Event]
-) -> T:
+def _wait(future: Future[T], deadline: Optional[float], cancelled: Optional[threading.Event]) -> T:
     while True:
         if cancelled is not None and cancelled.is_set():
             raise urllib3.exceptions.TimeoutError("Request cancelled")
@@ -66,7 +64,7 @@ def _complete(result: Future[T], send: Callable[[], T]) -> None:
         result.set_exception(exc)
 
 
-def request_with_deadline(pool_options, seconds, method, url, **options):
+def request_with_deadline(pool_options, seconds, method, url, *, manager_factory=None, **options):
     deadline = time.monotonic() + seconds
     cancelled = cancellation_event()
     lock = threading.Lock()
@@ -81,7 +79,8 @@ def request_with_deadline(pool_options, seconds, method, url, **options):
 
     def send():
         # A timed-out socket must never be returned to another caller's pool.
-        with urllib3.PoolManager(**pool_options) as manager:
+        manager = manager_factory() if manager_factory is not None else urllib3.PoolManager(**pool_options)
+        with manager:
             pool = manager.connection_from_url(url)
 
             class DeadlineConnection(pool.ConnectionCls):

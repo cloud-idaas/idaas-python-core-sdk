@@ -21,6 +21,7 @@ from cloud_idaas.core.credential import IDaaSCredential, IDaaSTokenResponse
 from cloud_idaas.core.exceptions import ClientException, CredentialException
 from cloud_idaas.core.http._diagnostics import read_credential_source
 from cloud_idaas.core.http.default_http_client import HttpClientFactory
+from cloud_idaas.core.http.http_client import HttpClient
 from cloud_idaas.core.http.oauth2_token_util import OAuth2TokenUtil
 from cloud_idaas.core.implementation.abstract_refreshed_credential_provider import AbstractRefreshedCredentialProvider
 from cloud_idaas.core.implementation.authentication.oidc.human_federated_oidc_token_provider import (
@@ -39,14 +40,8 @@ class IDaaSMachineCredentialProvider(AbstractRefreshedCredentialProvider[IDaaSCr
     """
     Machine credential provider for IDaaS.
 
-    Supports the following authentication methods:
-    - CLIENT_SECRET_BASIC: Client secret in HTTP Basic Auth
-    - CLIENT_SECRET_POST: Client secret in POST body
-    - CLIENT_SECRET_JWT: Client assertion using client secret
-    - PRIVATE_KEY_JWT: Client assertion using private key
-    - PKCS7: PKCS7 attested document
-    - OIDC: OIDC token
-    - PCA: Private Certificate Authority
+    Supports client secrets (Basic, POST and JWT), private-key JWT,
+    PKCS7 instance documents, OIDC tokens and PCA assertions.
     """
 
     def __init__(
@@ -65,6 +60,8 @@ class IDaaSMachineCredentialProvider(AbstractRefreshedCredentialProvider[IDaaSCr
         async_credential_update_enabled: bool = True,
         stale_value_behavior: StaleValueBehavior = StaleValueBehavior.LENIENT,
         plugin_name: Optional[str] = None,
+        clock: Optional[Callable[[], datetime]] = None,
+        http_client: Optional[HttpClient] = None,
     ):
         """
         Initialize the IDaaS machine credential provider.
@@ -95,7 +92,9 @@ class IDaaSMachineCredentialProvider(AbstractRefreshedCredentialProvider[IDaaSCr
             OAuth2TokenUtil.validate_token_endpoint(token_endpoint)
 
         super().__init__(
-            async_credential_update_enabled, stale_value_behavior,
+            async_credential_update_enabled,
+            stale_value_behavior,
+            clock,
             shared_refresh_wait=cached_result_supplier.BLOCKING_REFRESH_MAX_WAIT,
         )
 
@@ -112,7 +111,8 @@ class IDaaSMachineCredentialProvider(AbstractRefreshedCredentialProvider[IDaaSCr
         self._x509_cert_chains = x509_cert_chains
         self._plugin_name = plugin_name
         self._plugin_context: Callable[[], AbstractContextManager[None]] = nullcontext
-        self._http_context = HttpClientFactory._capture_context()
+        self._clock = clock
+        self._http_context = HttpClientFactory._capture_context(http_client=http_client)
 
     @property
     def authn_method(self) -> TokenAuthnMethod:
@@ -221,7 +221,15 @@ class IDaaSMachineCredentialProvider(AbstractRefreshedCredentialProvider[IDaaSCr
 
     def get_credential(self) -> IDaaSCredential:
         """Return an independent snapshot of the current credential."""
-        return copy(self.get_cached_result_supplier().get())
+        credential = copy(self.get_cached_result_supplier().get())
+        now = self._clock().timestamp() if self._clock is not None else time.time()
+        if (
+            isinstance(credential, IDaaSTokenResponse)
+            and credential.expires_at is not None
+            and credential.expires_at <= now
+        ):
+            raise CredentialException("ExpiredCredential", "Cached token is expired")
+        return credential
 
     def _get_token_from_idaas(self) -> IDaaSTokenResponse:
         handlers = (
@@ -259,6 +267,10 @@ class IDaaSMachineCredentialProvider(AbstractRefreshedCredentialProvider[IDaaSCr
         if self._client_assertion_provider is None:
             raise ValueError("clientAssertionProvider is null")
         assertion = read_credential_source(self._client_assertion_provider.get_client_assertion)
+        if self._authn_method == TokenAuthnMethod.PRIVATE_KEY_JWT and getattr(
+            self._client_assertion_provider, "rsa_pss_key", False
+        ):
+            raise CredentialException("UnsupportedPrivateKeyJwtAlgorithm", "PRIVATE_KEY_JWT requires an RSA assertion")
         if self._authn_method == TokenAuthnMethod.PRIVATE_KEY_JWT:
             assertion = validate_private_key_assertion(assertion)
         return OAuth2TokenUtil.get_token_with_client_assertion(
@@ -288,14 +300,17 @@ class IDaaSMachineCredentialProvider(AbstractRefreshedCredentialProvider[IDaaSCr
             raise ValueError("oidcTokenProvider is null")
         human = isinstance(self._oidc_token_provider, HumanFederatedOidcTokenProvider)
         if human:
-            HttpClientFactory._require_verified_tls(self._http_context[0])
+            HttpClientFactory._require_verified_tls(self._http_context.transport)
         assertion = read_credential_source(self._oidc_token_provider.get_oidc_token)
         if not assertion or not assertion.strip():
             raise CredentialException("EmptyOidcToken", "OIDC credential source returned an empty token")
         try:
             return OAuth2TokenUtil.get_token_with_oidc_federated_credential(
-                self._client_id, self._application_federated_credential_name, assertion,
-                self._token_endpoint, self._scope,
+                self._client_id,
+                self._application_federated_credential_name,
+                assertion,
+                self._token_endpoint,
+                self._scope,
             )
         except ClientException as error:
             if human and _denies_federation(error):
@@ -334,7 +349,7 @@ class IDaaSMachineCredentialProvider(AbstractRefreshedCredentialProvider[IDaaSCr
         Returns:
             RefreshResult containing the new credential and timing information.
         """
-        request_started_at = time.time()
+        request_started_at = self._clock().timestamp() if self._clock is not None else time.time()
         with HttpClientFactory._use_context(self._http_context):
             token_response = self._get_token_from_idaas()
         if not isinstance(token_response, IDaaSTokenResponse):
@@ -350,7 +365,7 @@ class IDaaSMachineCredentialProvider(AbstractRefreshedCredentialProvider[IDaaSCr
         except (ValueError, OSError, OverflowError):
             raise CredentialException("InvalidTokenResponse", "Token expiration is out of range") from None
         # Thresholds already due when the request finishes stay due.
-        ttl = token_response.expires_in
+        ttl = min(token_response.expires_in, deadline - request_started_at)
         stale_time = datetime.fromtimestamp(max(0.0, deadline - ttl / 5), tz=timezone.utc)
         prefetch_time = datetime.fromtimestamp(max(0.0, deadline - ttl / 3), tz=timezone.utc)
 
@@ -454,7 +469,7 @@ class IDaaSMachineCredentialProviderBuilder:
         self._plugin_name = value
         return self
 
-    def build(self) -> IDaaSMachineCredentialProvider:
+    def build(self, *, http_client: Optional[HttpClient] = None) -> IDaaSMachineCredentialProvider:
         """
         Build the IDaaS machine credential provider.
 
@@ -476,4 +491,5 @@ class IDaaSMachineCredentialProviderBuilder:
             async_credential_update_enabled=self._async_credential_update_enabled,
             stale_value_behavior=self._stale_value_behavior,
             plugin_name=self._plugin_name,
+            http_client=http_client,
         )
