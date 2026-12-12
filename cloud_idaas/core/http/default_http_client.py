@@ -5,7 +5,8 @@ IDaaS Python SDK - Default HTTP Client Implementation
 import os
 import ssl
 import threading
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import CancelledError
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, NamedTuple, Optional
@@ -15,24 +16,21 @@ import urllib3
 
 from cloud_idaas.core.config.http_configuration import HttpConfiguration
 from cloud_idaas.core.constants import HttpConstants
-from cloud_idaas.core.domain import ErrResponse
 from cloud_idaas.core.exceptions import (
-    ClientException,
     ConfigException,
-    CredentialException,
     HttpException,
     IDaaSException,
-    ServerException,
 )
 from cloud_idaas.core.http._deadline_request import cancellation_event, interruptible_send, request_with_deadline
-from cloud_idaas.core.http._diagnostics import _public_http_error, call_external, request_secrets
+from cloud_idaas.core.http._diagnostics import call_external, request_secrets
 from cloud_idaas.core.http._environment_proxy import resolve_proxies, select_proxy
+from cloud_idaas.core.http._response import custom_response_error, handle_response, response_error
+from cloud_idaas.core.http._retry_hint import skip_credential_backoff
 from cloud_idaas.core.http._transport_errors import transport_failure
 from cloud_idaas.core.http.content_type import ContentType
 from cloud_idaas.core.http.http_client import HttpClient, _HttpTransport
 from cloud_idaas.core.http.http_request import HttpRequest
 from cloud_idaas.core.http.http_response import HttpResponse
-from cloud_idaas.core.util.json_util import JSONUtil
 
 
 def _get_ca_bundle() -> Optional[str]:
@@ -213,6 +211,8 @@ class DefaultHttpClient(HttpClient):
 
         except IDaaSException:
             raise
+        except CancelledError:
+            failure = skip_credential_backoff(HttpException("HTTP request failed"))
         except Exception as error:
             failure = transport_failure(error)
         # Raise outside the handler to detach raw transport context.
@@ -280,63 +280,9 @@ class DefaultHttpClient(HttpClient):
         return None
 
     def _handle_response(self, response, request: Optional[HttpRequest] = None) -> HttpResponse:
-        """
-        Handle HTTP response.
+        return handle_response(response, request, self._response_error)
 
-        Args:
-            response: urllib3 response.
-
-        Returns:
-            HttpResponse.
-
-        Raises:
-            CredentialException: For successful responses with an invalid encoding.
-            ClientException: For 4xx errors.
-            ServerException: For 5xx errors.
-        """
-        status_code = response.status
-        try:
-            body = response.data.decode("utf-8") if response.data else ""
-        except UnicodeDecodeError:
-            body = None
-        if body is None:
-            if 200 <= status_code < 300:
-                failure = CredentialException("InvalidResponseEncoding", "Invalid HTTP response encoding")
-                failure.status_code = status_code
-                raise failure
-            category = ServerException if status_code >= 500 else ClientException
-            raise category(str(status_code), "Invalid HTTP response encoding", status_code=status_code)
-
-        headers = getattr(response, "headers", None)
-        if 200 <= status_code < 300:
-            result = HttpResponse(status_code, body)
-            result.headers = dict(headers or {})
-            return result
-        raise self._response_error(status_code, body, headers, request_secrets(request) if request else ())
-
-    @staticmethod
-    def _response_error(status: int, body: str, headers, secrets: tuple[str, ...]) -> IDaaSException:
-        fields = {k.lower(): v for k, v in headers.items()} if isinstance(headers, Mapping) else {}
-        try:
-            data = JSONUtil.parse_object(body, dict)
-        except (ValueError, KeyError, TypeError):
-            data = {}
-            content_type = fields.get("content-type")
-            plain = isinstance(content_type, str) and content_type.partition(";")[0].strip().lower() == "text/plain"
-            if plain and len(body) <= 1024 and not body.lstrip().startswith(("<", "{", "[")):
-                data["error_description"] = body.strip()
-        error = ErrResponse.from_dict(data if isinstance(data, dict) else {})
-        request_id = (
-            error.request_id or fields.get("x-acs-request-id") or fields.get("x-request-id") or fields.get("request-id")
-        )
-        return _public_http_error(
-            ClientException if status < 500 else ServerException,
-            error.error,
-            request_id,
-            status,
-            error.error_description,
-            secrets,
-        )
+    _response_error = staticmethod(response_error)
 
 
 class _HttpRequestContext(NamedTuple):
@@ -483,7 +429,7 @@ class HttpClientFactory:
         if not isinstance(status, int) or not 100 <= status <= 599:
             raise HttpException("Transport returned an invalid HTTP status")
         if not 200 <= status < 300:
-            raise DefaultHttpClient._response_error(status, response.body or "", response.headers, secrets)
+            raise custom_response_error(response, status, secrets)
         return response
 
     @classmethod

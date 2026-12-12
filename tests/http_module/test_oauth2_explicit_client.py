@@ -1,13 +1,15 @@
 """调用方显式 HTTP 客户端应覆盖所有机器认证请求。"""
 
 import json
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import urllib3
 
 from cloud_idaas.core.config import IDaaSClientConfig
+from cloud_idaas.core.exceptions import ServerException
 from cloud_idaas.core.factory.idaas_credential_provider_factory import IDaaSCredentialProviderFactory
+from cloud_idaas.core.http import oauth2_token_util
 from cloud_idaas.core.http.default_http_client import HttpClientFactory
 from cloud_idaas.core.http.http_client import HttpClient
 from cloud_idaas.core.http.http_response import HttpResponse
@@ -75,6 +77,56 @@ def test_machine_auth_uses_caller_http_client(operation, args):
     assert token.access_token == "offline-token"
     assert len(client.requests) == 1
     assert client.requests[0].url == "https://token.invalid"
+
+
+def test_device_authorization_body_timeout_keeps_response_diagnostics(monkeypatch):
+    class LazyResponse(HttpResponse):
+        @property
+        def body(self):
+            raise urllib3.exceptions.ReadTimeoutError(None, "/device", "private transport detail")
+
+    response = LazyResponse(201)
+    response.headers = {"X-Acs-Request-Id": "test-device-request"}
+    client = CallerClient()
+    monkeypatch.setattr(client, "send", lambda request: response)
+    monkeypatch.setattr(HttpClientFactory, "_custom_client", client)
+
+    with pytest.raises(ServerException) as caught:
+        OAuth2TokenUtil.get_device_code("client", "openid offline_access", "https://device.invalid")
+    error = caught.value
+    assert (error.error_code, error.status_code, error.request_id) == ("ReadTimeOut", 201, "test-device-request")
+    assert error.__context__ is None
+    assert "private transport detail" not in str(error)
+
+
+def test_token_read_uses_request_diagnostics_captured_before_send(monkeypatch):
+    class LazyResponse(HttpResponse):
+        @property
+        def body(self):
+            raise urllib3.exceptions.ReadTimeoutError(None, "/token", "private transport detail")
+
+    response = LazyResponse(200)
+    response.headers = {"X-Request-Id": "test-token-request"}
+    client = CallerClient()
+
+    def send(request):
+        client.requests.append(request)
+        request.form_body.pop("client_assertion")
+        return response
+
+    monkeypatch.setattr(client, "send", send)
+    read = Mock(wraps=oauth2_token_util.read_success_response_body)
+    monkeypatch.setattr(oauth2_token_util, "read_success_response_body", read)
+    with pytest.raises(ServerException) as caught:
+        OAuth2TokenUtil.get_token_with_client_assertion(
+            "client", "offline-assertion", "https://token.invalid", "scope", http_client=client
+        )
+    assert read.call_count == 1
+    assert "offline-assertion" in read.call_args.args[1]
+    assert len(client.requests) == 1
+    error = caught.value
+    assert (error.error_code, error.status_code, error.request_id) == ("ReadTimeOut", 200, "test-token-request")
+    assert error.__context__ is None
 
 
 @pytest.mark.parametrize(

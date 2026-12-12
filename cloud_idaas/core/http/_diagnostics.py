@@ -6,7 +6,7 @@ import json
 import re
 from asyncio import CancelledError as AsyncCancelledError
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import CancelledError
 from http import HTTPStatus
 from typing import Literal, Optional, TypeVar, Union
@@ -24,6 +24,8 @@ from cloud_idaas.core.exceptions import (
     ServerException,
     _DeviceAuthorizationInteractionRequired,
 )
+from cloud_idaas.core.http._retry_hint import CoolingDown, attach_cooldown, copy_retry_metadata
+from cloud_idaas.core.http._transport_errors import _TransportException
 from cloud_idaas.core.http.content_type import ContentType
 from cloud_idaas.core.http.http_request import HttpRequest
 from cloud_idaas.core.util._safe_text import SENSITIVE_FIELD, safe_text
@@ -124,6 +126,10 @@ def _public_http_error(
 
 
 def copy_http_error(exc: Union[ClientException, ServerException], secrets: tuple[str, ...]) -> IDaaSException:
+    return copy_retry_metadata(exc, _copy_http_error(exc, secrets))
+
+
+def _copy_http_error(exc: Union[ClientException, ServerException], secrets: tuple[str, ...]) -> IDaaSException:
     if isinstance(exc, ConfigException):
         code = exc.error_code if isinstance(exc.error_code, ErrorCode) else safe_text(exc.error_code, secrets)
         return ConfigException(code, safe_text(exc.error_message, secrets) or "Invalid configuration")
@@ -136,14 +142,24 @@ def copy_http_error(exc: Union[ClientException, ServerException], secrets: tuple
         )
     if isinstance(exc.error_code, str) and exc.error_code in TRANSPORT_ERROR_MESSAGES:
         cause = wrap_safe_exception(exc, CredentialException, "Credential acquisition failed").cause
-        assert isinstance(cause, IDaaSException)
-        return cause
+        assert isinstance(cause, (ClientException, ServerException))
+        if getattr(exc, "_response_body_read_failed", False) is True:
+            return _public_http_error(
+                type(exc) if type(exc) in (ClientException, ServerException, _TransportException) else type(cause),
+                exc.error_code,
+                exc.request_id,
+                exc.status_code,
+                TRANSPORT_ERROR_MESSAGES[exc.error_code],
+                secrets,
+            )
+        return _public_http_error(
+            type(cause), cause.error_code, cause.request_id, cause.status_code, cause.error_message, secrets
+        )
     category = ServerException if isinstance(exc, ServerException) else ClientException
     return _public_http_error(category, exc.error_code, exc.request_id, exc.status_code, exc.error_message, secrets)
 
 
-def _classified_cause(exc: BaseException, secrets: tuple[str, ...]) -> Optional[IDaaSException]:
-    """Copy the nearest classified cause without retaining third-party exceptions."""
+def _error_chain(exc: BaseException) -> Iterator[BaseException]:
     pending = deque([exc])
     seen: set[int] = set()
     while pending and len(seen) < 32:
@@ -151,18 +167,38 @@ def _classified_cause(exc: BaseException, secrets: tuple[str, ...]) -> Optional[
         if id(current) in seen:
             continue
         seen.add(id(current))
-        if isinstance(current, (ClientException, ServerException)):
-            return copy_http_error(current, secrets)
+        yield current
         if isinstance(current, IDaaSException) and current.cause is not None:
             pending.append(current.cause)
         chained = current.__cause__ or (None if current.__suppress_context__ else current.__context__)
         if chained is not None:
             pending.append(chained)
-    return None
+
+
+def _classified_cause(exc: BaseException, secrets: tuple[str, ...]) -> Optional[IDaaSException]:
+    """Copy the nearest classified cause without retaining third-party exceptions."""
+    return next(
+        (
+            copy_http_error(error, secrets)
+            for error in _error_chain(exc)
+            if isinstance(error, (ClientException, ServerException))
+        ),
+        None,
+    )
+
+
+def _preserve_inherited_cooldown(original: BaseException, failure: BaseException) -> None:
+    # The nearest classified HTTP error can sit below the cache that owns the cooldown.
+    for error in _error_chain(original):
+        cooling = getattr(error, "_cooling_down", None)
+        if type(cooling) is CoolingDown:
+            attach_cooldown(failure, cooling)
+            return
 
 
 def _copy_http_exception(exc: HttpException, secrets: tuple[str, ...]) -> HttpException:
-    return HttpException(safe_text(exc.message, secrets) or "HTTP request failed", _classified_cause(exc, secrets))
+    failure = HttpException(safe_text(exc.message, secrets) or "HTTP request failed", _classified_cause(exc, secrets))
+    return copy_retry_metadata(exc, failure)
 
 
 def _copy_credential_error(exc: CredentialException, secrets: tuple[str, ...]) -> CredentialException:
@@ -177,7 +213,7 @@ def _copy_credential_error(exc: CredentialException, secrets: tuple[str, ...]) -
         request_id=_safe_request_id(exc.request_id, secrets) or getattr(cause, "request_id", None),
     )
     failure.status_code = _safe_http_status(getattr(exc, "status_code", None)) or getattr(cause, "status_code", None)
-    return failure
+    return copy_retry_metadata(exc, failure)
 
 
 def _copy_cache_error(exc: CacheException, secrets: tuple[str, ...]) -> CacheException:
@@ -197,7 +233,7 @@ def _copy_cache_error(exc: CacheException, secrets: tuple[str, ...]) -> CacheExc
     failure.status_code = _safe_http_status(exc.status_code) or getattr(cause, "status_code", None)
     failure.cached_credential_expired = exc.cached_credential_expired
     failure.__cause__ = cause
-    return failure
+    return copy_retry_metadata(exc, failure)
 
 
 def read_credential_source(operation: Callable[[], _T]) -> _T:
@@ -209,28 +245,34 @@ def call_external(
     operation: Callable[[], _T],
     *,
     secrets: tuple[str, ...] = (),
-    origin: Literal["transport", "plugin", "source"] = "transport",
+    origin: Literal["transport", "plugin", "source", "refresh"] = "transport",
 ) -> _T:
     """Copy useful diagnostics while detaching third-party request objects and exception chains."""
+    original: Optional[BaseException] = None
     try:
         return operation()
     except (AsyncCancelledError, CancelledError) as cancel:
-        failure: BaseException = type(cancel)()
+        original = cancel
+        failure: BaseException = copy_retry_metadata(cancel, type(cancel)())
     except (ClientException, ServerException) as exc:
+        original = exc
         if isinstance(exc, ConfigException) and exc.error_code == "RecursiveCredentialCreation":
             failure = ConfigException("RecursiveCredentialCreation", "Recursive credential creation")
         else:
             failure = copy_http_error(exc, secrets)
     except HttpException as exc:
+        original = exc
         failure = _copy_http_exception(exc, secrets)
     except CredentialException as exc:
-        if origin == "source" and isinstance(exc, _DeviceAuthorizationInteractionRequired):
+        original = exc
+        if origin in ("source", "refresh") and isinstance(exc, _DeviceAuthorizationInteractionRequired):
             failure = _DeviceAuthorizationInteractionRequired()
         else:
             failure = _copy_credential_error(exc, secrets)
     except Exception as exc:
-        if origin == "source":
-            failure = _source_failure(exc, secrets)
+        original = exc
+        if origin in ("source", "refresh"):
+            failure = copy_retry_metadata(exc, _source_failure(exc, secrets))
         else:
             message = safe_text(exc.args[0], secrets) if exc.args else None
             cause = _classified_cause(exc, secrets)
@@ -239,6 +281,12 @@ def call_external(
                 if origin == "plugin"
                 else HttpException("HTTP request failed", cause)
             )
+    if origin in ("source", "refresh") and original is not None:
+        _preserve_inherited_cooldown(original, failure)
+        vars(failure)["_credential_source_failure"] = (
+            origin == "source" or getattr(original, "_credential_source_failure", False) is True
+        )
+    del original
     raise failure
 
 

@@ -300,6 +300,10 @@ access_token = provider.get_bearer_token()
 
 For another granted scope, use `get_idaas_credential_provider_by_scope("api.example.com|read:file")` on the same factory. Repeated calls reuse the provider for that scope. See the [client secret example](samples/client_secret_authentication.py).
 
+### Credential refresh failures
+
+In Core 0.0.9b0, eligible refresh failures put built-in credential providers into cooldown. An explicit authorization refusal stops delivery of the cached credential. During the cooldown, the provider returns an unexpired cached credential when the policy allows it or reports an error promptly. The next eligible access can refresh again.
+
 ## Token Exchange
 
 Token Exchange (RFC 8693) allows you to exchange a subject token for a new access token with different scopes or audiences. This is useful for token downgrading and service-to-service access scenarios.

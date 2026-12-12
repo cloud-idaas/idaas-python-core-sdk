@@ -102,6 +102,7 @@ def virtual_time(monkeypatch):
     clock = Clock()
     monkeypatch.setattr(time, "time", clock.epoch)
     monkeypatch.setattr(cache_module, "_get_current_time", clock.now)
+    monkeypatch.setattr(cache_module, "_monotonic", lambda: float(clock.seconds))
     monkeypatch.setattr(cache_module.random, "random", lambda: 0)
     return clock
 
@@ -159,10 +160,10 @@ def test_r1_prefetch_failure_keeps_valid_token_until_wait_boundary(policy, isola
         failure_event = (
             "credential_refresh_fallback" if policy == StaleValueBehavior.LENIENT else "credential_refresh_failed"
         )
-        assert [record.event for record in caplog.records if record.name == cache_logger] == [
-            "credential_refresh_succeeded",
-            failure_event,
-        ]
+        events = [record.event for record in caplog.records if record.name == cache_logger]
+        assert events[0] == "credential_refresh_succeeded"
+        assert "credential_refresh_failed" in events
+        assert failure_event in events
         assert provider.get_credential() == original
         assert transport.calls == 2, "Prefetch failure must not force a synchronous retry before stale"
     finally:

@@ -222,6 +222,138 @@ def test_restart_fallback_checks_delivery_expiration_and_refresh_error(session, 
     authorize.assert_not_called()
 
 
+@requires_disk_cache
+def test_restart_fallback_keeps_upstream_cooldown_through_expiry(session, monkeypatch):
+    from cloud_idaas.core.cache import cached_result_supplier
+    from cloud_idaas.core.http import _retry_hint
+
+    _, authorize, _, refresh, _ = session
+    with provider() as previous:
+        stored = credential(ttl=60)
+        previous._session.write(stored)
+    clock = [100.0]
+    monkeypatch.setattr(cached_result_supplier, "_monotonic", lambda: clock[0])
+    monkeypatch.setattr(_retry_hint.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(cached_result_supplier.random, "random", lambda: 0.0)
+    refresh.side_effect = _retry_hint.attach_retry_hint(
+        ServerException("FixtureDown", "Temporarily unavailable", status_code=503),
+        _retry_hint.retry_hint(503, {"Retry-After": "120"}),
+    )
+    with provider(failure_mode="LENIENT") as current:
+        assert current.get_credential().expires_at == stored.expires_at
+        clock[0] = 159
+        assert current.get_credential().expires_at == stored.expires_at
+        assert stored.expires_at is not None
+        monkeypatch.setattr(_retry_hint.time, "time", lambda: stored.expires_at)
+        current.get_cached_result_supplier()._clock = lambda: datetime.fromtimestamp(stored.expires_at, timezone.utc)
+        with pytest.raises(CacheException) as expired:
+            current.get_credential()
+        assert expired.value._cooling_down.until == 220
+        with IDaaSMachineCredentialProvider(**_target_arguments(current)) as target:
+            with pytest.raises(CacheException) as downstream:
+                target.get_bearer_token()
+            assert downstream.value._cooling_down.until == 220
+            assert target.get_cached_result_supplier()._refresh_coordinator._failure_count == 0
+    refresh.assert_called_once()
+    authorize.assert_not_called()
+
+
+@requires_disk_cache
+def test_restart_fallback_expiring_before_publication_keeps_retry_after(session, monkeypatch):
+    from cloud_idaas.core.cache import cached_result_supplier
+    from cloud_idaas.core.http import _retry_hint
+
+    _, authorize, _, refresh, clock = session
+    with provider() as previous:
+        stored = credential(ttl=60)
+        assert previous._session.write(stored)
+    monkeypatch.setattr(cached_result_supplier, "_monotonic", lambda: clock[0])
+    monkeypatch.setattr(cached_result_supplier.random, "random", lambda: 0.0)
+    refresh.side_effect = _retry_hint.attach_retry_hint(
+        ServerException("FixtureDown", "Temporarily unavailable", "fixture-id", status_code=503),
+        _retry_hint.retry_hint(503, {"Retry-After": "120"}),
+    )
+
+    with provider(failure_mode="LENIENT") as current:
+        cache = current.get_cached_result_supplier()
+        can_use_fallback = current._can_use_disk_fallback
+
+        def expire_after_fallback_check(value, error):
+            allowed = can_use_fallback(value, error)
+            cache._clock = lambda: datetime.fromtimestamp(stored.expires_at, timezone.utc)
+            return allowed
+
+        monkeypatch.setattr(current, "_can_use_disk_fallback", expire_after_fallback_check)
+        for now in (100.0, 106.0, 219.0):
+            clock[0] = now
+            with pytest.raises(CacheException) as caught:
+                current.get_credential()
+            error = caught.value
+            assert error.error_code == "ExpiredCredential"
+            assert error.cached_credential_expired
+            assert (error.status_code, error.request_id) == (503, "fixture-id")
+            assert error._cooling_down.until == 220
+    refresh.assert_called_once()
+    authorize.assert_not_called()
+
+
+@requires_disk_cache
+@pytest.mark.parametrize("failure_mode", ["STRICT", "LENIENT"])
+def test_completed_prefetch_requiring_interaction_stops_delivery(session, monkeypatch, failure_mode):
+    _, authorize, _, refresh, _ = session
+    with provider(user_code_handler=None, failure_mode=failure_mode) as current:
+        assert current._session.write(credential())
+        assert current.get_bearer_token() == "synthetic-human"
+        cache = current.get_cached_result_supplier()
+        now = cache._cached_value.prefetch_time
+        cache._clock = lambda: now
+        queued = []
+        monkeypatch.setattr(cache._prefetch_strategy, "prefetch", queued.append)
+        monkeypatch.setattr(human.sys.stdout, "isatty", lambda: False)
+        refresh.side_effect = ClientException("invalid_grant", "Revoked", status_code=400)
+        assert current.get_bearer_token() == "synthetic-human"
+        with pytest.raises(CredentialException, match="DeviceAuthorizationInteractionRequired"):
+            queued.pop()()
+        with pytest.raises(CredentialException, match="DeviceAuthorizationInteractionRequired"):
+            current.get_bearer_token()
+    refresh.assert_called_once()
+    authorize.assert_not_called()
+
+
+@requires_disk_cache
+def test_prefetch_reauthorization_failure_discards_rejected_session_and_keeps_cooldown(session, monkeypatch):
+    from cloud_idaas.core.cache import cached_result_supplier
+    from cloud_idaas.core.http import _retry_hint
+
+    _, authorize, _, refresh, clock = session
+    monkeypatch.setattr(cached_result_supplier, "_monotonic", lambda: clock[0])
+    monkeypatch.setattr(cached_result_supplier.random, "random", lambda: 0.0)
+    with provider(failure_mode="LENIENT") as current:
+        assert current._session.write(credential())
+        assert current.get_bearer_token() == "synthetic-human"
+        cache = current.get_cached_result_supplier()
+        now = cache._cached_value.prefetch_time
+        cache._clock = lambda: now
+        queued = []
+        monkeypatch.setattr(cache._prefetch_strategy, "prefetch", queued.append)
+        refresh.side_effect = ClientException("invalid_grant", "Revoked", status_code=400)
+        authorize.side_effect = _retry_hint.attach_retry_hint(
+            ServerException("FixtureDown", "Temporarily unavailable", status_code=503),
+            _retry_hint.retry_hint(503, {"Retry-After": "120"}),
+        )
+
+        assert current.get_bearer_token() == "synthetic-human"
+        with pytest.raises(CacheException) as failed:
+            queued.pop()()
+        with pytest.raises(CacheException) as cooled:
+            current.get_bearer_token()
+        for error in (failed.value, cooled.value):
+            assert error.status_code == 503
+            assert error._cooling_down.until == 220
+    refresh.assert_called_once()
+    authorize.assert_called_once()
+
+
 def test_contended_directory_lock_preserves_memory_session(session):
     fcntl = pytest.importorskip("fcntl")
     root, _, poll, _, _ = session
@@ -673,7 +805,7 @@ def test_target_lifetime_starts_with_target_request(session, monkeypatch, exchan
         (True, 403, "access_denied", True),
         (True, 429, "temporarily_unavailable", False),
         (True, 503, "server_error", False),
-        (False, 403, "access_denied", False),
+        (False, 403, "access_denied", True),
     ],
 )
 def test_target_refresh_distinguishes_denials_from_transient_failures(session, human_source, status, code, discard):
@@ -701,7 +833,11 @@ def test_target_refresh_distinguishes_denials_from_transient_failures(session, h
 @pytest.mark.parametrize(
     "status,code", [(403, "access_denied"), (400, "invalid_application_federated_credential_name")]
 )
-def test_target_prefetch_denial_invalidates_old_value_until_successful_refresh(session, status, code):
+def test_target_prefetch_denial_invalidates_old_value_until_successful_refresh(session, status, code, monkeypatch):
+    from cloud_idaas.core.cache import cached_result_supplier
+
+    clock = [100.0]
+    monkeypatch.setattr(cached_result_supplier, "_monotonic", lambda: clock[0])
     transport = Mock()
     transport.send.return_value = _target_response()
     HttpClientFactory.set_http_client(transport)
@@ -717,10 +853,13 @@ def test_target_prefetch_denial_invalidates_old_value_until_successful_refresh(s
         transport.send.return_value = HttpResponse(status, json.dumps({"error": code}))
         with pytest.raises(CacheException):
             queued.pop()()
+        attempts = transport.send.call_count
         transport.send.return_value = HttpResponse(503, '{"error":"server_error"}')
         with pytest.raises(CacheException):
             target.get_bearer_token()
+        assert transport.send.call_count == attempts + 1
         transport.send.return_value = _target_response("recovered")
+        clock[0] += 30
         assert target.get_bearer_token() == "recovered"
 
 
@@ -1033,6 +1172,12 @@ def test_rejected_provider_recovers_late_same_login_without_retrying_rejected_to
         source._session.write(credential(refresh="late-successor"), session_id)
         assert source.get_credential().refresh_token == "late-successor"
         assert refresh.call_count == 1
+        cache = source.get_cached_result_supplier()
+        stale = cache._cached_value.stale_time
+        cache._clock = lambda: stale
+        refresh.side_effect = ServerException("FixtureDown", "Temporarily unavailable", status_code=503)
+        assert source.get_credential().refresh_token == "late-successor"
+        assert refresh.call_count == 2
         authorize.assert_not_called()
 
 

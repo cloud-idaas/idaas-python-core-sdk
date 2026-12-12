@@ -10,11 +10,12 @@ from asyncio import CancelledError
 from concurrent.futures import CancelledError as FutureCancelledError
 from copy import copy
 from datetime import datetime, timezone
-from typing import Callable, Optional
+from typing import Callable, Optional, Union
 from urllib.parse import urlsplit
 
 from cloud_idaas.core._safe_exception import CONNECT_FAILURE_CODES
 from cloud_idaas.core.cache import RefreshResult, StaleValueBehavior
+from cloud_idaas.core.cache._refresh_failure import RefreshFailure, _FallbackRefreshResult
 from cloud_idaas.core.credential import IDaaSTokenResponse
 from cloud_idaas.core.exceptions import (
     ClientException,
@@ -34,33 +35,6 @@ from cloud_idaas.core.provider import IDaaSCredentialProvider
 from cloud_idaas.core.util._safe_text import safe_text
 
 logger = logging.getLogger(__name__)
-
-
-_FEDERATION_DENIALS = {
-    "access_denied",
-    "insufficient_scope",
-    "invalid_client",
-    "invalid_application_federated_credential_name",
-    "invalid_client_assertion",
-    "invalid_client_assertion_type",
-    "invalid_client_credential",
-    "invalid_federated_credential_provider",
-    "invalid_grant",
-    "invalid_scope",
-    "invalid_target",
-    "invalid_token",
-    "operation_denied_by_license",
-    "unauthorized_client",
-}
-
-
-def _denies_federation(error: ClientException) -> bool:
-    status = error.status_code
-    if status in (401, 403):
-        return True
-    if status in (None, 404) and error.error_code in {"application_federated_credential_not_found", "scope_not_found"}:
-        return True
-    return (status is None or status == 400) and error.error_code in _FEDERATION_DENIALS
 
 
 def _require_terminal() -> None:
@@ -131,6 +105,7 @@ class HumanFederatedOidcTokenProvider(AbstractRefreshedCredentialProvider[IDaaST
             cancelled=self._stopped,
         )
         super().__init__(stale_value_behavior=StaleValueBehavior(failure_mode), share_refresh=True)
+        self._cached_result_supplier._enable_failure_backoff()
 
     @property
     def client_id(self) -> str:
@@ -169,21 +144,31 @@ class HumanFederatedOidcTokenProvider(AbstractRefreshedCredentialProvider[IDaaST
     def _refresh_credential(self) -> RefreshResult[IDaaSTokenResponse]:
         self._ensure_open()
         with cancel_requests_on(self._stopped), HttpClientFactory._use_context(self._http_context):
-            token = self._acquire()
+            try:
+                acquired = self._acquire()
+            except Exception as error:
+                if self._rejected_refresh is not None:
+                    # Recovery can fail independently of the rejected session.
+                    vars(error)["_rejected_cached_value"] = True
+                raise
+        token, failure = acquired if isinstance(acquired, tuple) else (acquired, None)
         self._ensure_open()
         self._last_token = copy(token)
+        if token.refresh_token != self._rejected_refresh:
+            self._rejected_refresh = None
         expiry = token.expires_at
         if expiry is None:
             raise CredentialException("InvalidTokenResponse", "Human session has no expiration")
         lifetime = token.expires_in
-        return RefreshResult(
+        result = RefreshResult(
             token,
             datetime.fromtimestamp(expiry - lifetime / 5, timezone.utc),
             datetime.fromtimestamp(expiry - lifetime / 3, timezone.utc),
             datetime.fromtimestamp(expiry, timezone.utc),
         )
+        return _FallbackRefreshResult(result, failure) if failure is not None else result
 
-    def _acquire(self) -> IDaaSTokenResponse:
+    def _acquire(self) -> Union[IDaaSTokenResponse, tuple[IDaaSTokenResponse, RefreshFailure]]:
         from_disk = not self._loaded
         if from_disk:
             snapshot = self._session.read()
@@ -213,7 +198,9 @@ class HumanFederatedOidcTokenProvider(AbstractRefreshedCredentialProvider[IDaaST
             self._persisted_session = (token, self._session_id)
         return token
 
-    def _recover_rotation(self, previous: IDaaSTokenResponse) -> Optional[IDaaSTokenResponse]:
+    def _recover_rotation(
+        self, previous: IDaaSTokenResponse
+    ) -> Optional[Union[IDaaSTokenResponse, tuple[IDaaSTokenResponse, RefreshFailure]]]:
         snapshot = self._session.read()
         if not snapshot or snapshot[1] != self._session_id:
             return None
@@ -235,7 +222,9 @@ class HumanFederatedOidcTokenProvider(AbstractRefreshedCredentialProvider[IDaaST
             self._rejected_refresh = latest.refresh_token
             return None
 
-    def _refresh_session(self, previous: IDaaSTokenResponse, *, from_disk: bool) -> IDaaSTokenResponse:
+    def _refresh_session(
+        self, previous: IDaaSTokenResponse, *, from_disk: bool
+    ) -> Union[IDaaSTokenResponse, tuple[IDaaSTokenResponse, RefreshFailure]]:
         if not previous.refresh_token:
             raise CredentialException("InvalidTokenResponse", "Missing session refresh token")
         try:
@@ -243,7 +232,7 @@ class HumanFederatedOidcTokenProvider(AbstractRefreshedCredentialProvider[IDaaST
         except (ServerException, ClientException, HttpException) as error:
             if from_disk and self._can_use_disk_fallback(previous, error):
                 logger.info("Using valid persisted human session after a transient refresh failure")
-                return previous
+                return previous, RefreshFailure.from_error(error)
             raise
         self._validate_token(token)
         if token.refresh_token is None:

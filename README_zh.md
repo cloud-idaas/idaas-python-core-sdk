@@ -300,6 +300,10 @@ access_token = provider.get_bearer_token()
 
 访问其他已授权的 scope 时，调用同一工厂的 `get_idaas_credential_provider_by_scope("api.example.com|read:file")`。同一 scope 会复用 Provider。参见[客户端密钥示例](samples/client_secret_authentication.py)。
 
+### 凭据刷新失败
+
+从 Core 0.0.9b0 起，内置凭据提供器遇到符合退避条件的刷新失败时进入冷却期。明确的授权拒绝会停止交付缓存凭据。冷却期内，缓存策略允许时返回仍有效的旧凭据，否则快速报错。达到下一次刷新时间后，由后续访问触发刷新。
+
 ## 令牌交换
 
 令牌交换（RFC 8693）允许您将主体令牌交换为具有不同范围或受众的新访问令牌。这对于令牌降级和服务间访问场景非常有用。

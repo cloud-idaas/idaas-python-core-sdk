@@ -11,9 +11,12 @@ import threading
 import uuid
 from typing import Callable, Optional, Union
 
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
+
 from cloud_idaas.core.constants import ErrorCode
 from cloud_idaas.core.exceptions import CredentialException
 from cloud_idaas.core.http._diagnostics import read_credential_source
+from cloud_idaas.core.http._retry_hint import skip_credential_backoff
 from cloud_idaas.core.provider.jwt_client_assertion_provider import JwtClientAssertionProvider
 from cloud_idaas.core.util._authentication_validation import validate_pca_key
 from cloud_idaas.core.util.pki_util import PkiUtil
@@ -61,6 +64,25 @@ def _is_rsa_pss_pkcs8(pem: str) -> bool:
         return False
 
 
+def _signing_algorithm(key, certificate: Optional[str]) -> str:
+    if isinstance(key, rsa.RSAPrivateKey):
+        if certificate is None or key.key_size <= 2048:
+            return "RS256"
+        if key.key_size <= 3072:
+            return "RS384"
+        return "RS512"
+    if isinstance(key, ec.EllipticCurvePrivateKey):
+        curve = key.curve
+        if isinstance(curve, ec.SECP256R1):
+            return "ES256"
+        if isinstance(curve, ec.SECP384R1):
+            return "ES384"
+        if isinstance(curve, ec.SECP521R1):
+            return "ES512"
+        raise CredentialException(ErrorCode.NOT_SUPPORTED_WEB_KEY.value, f"Unsupported EC curve: {curve.name}")
+    raise CredentialException(ErrorCode.NOT_SUPPORTED_WEB_KEY.value, f"Not supported web key: {type(key)}")
+
+
 class StaticPrivateKeyAssertionProvider(JwtClientAssertionProvider):
     """
     JWT client assertion provider that uses private key for signing.
@@ -89,13 +111,14 @@ class StaticPrivateKeyAssertionProvider(JwtClientAssertionProvider):
         self._scope: Optional[str] = None
 
     def _parse_key(self, pem: str):
-        self.rsa_pss_key = _is_rsa_pss_pkcs8(pem)
         try:
             key = PkiUtil.parse_private_key_from_pem(pem)
         except (ValueError, TypeError):
-            raise CredentialException(error_message="Failed to parse private key") from None
+            failure = CredentialException(error_message="Failed to parse private key")
+            raise skip_credential_backoff(failure) from None
         if self._certificate is not None:
             validate_pca_key(self._certificate, key)
+        self.rsa_pss_key = _is_rsa_pss_pkcs8(pem)
         return key
 
     def _signing_key(self):
@@ -154,7 +177,6 @@ class StaticPrivateKeyAssertionProvider(JwtClientAssertionProvider):
             from datetime import datetime, timedelta, timezone
 
             import jwt  # PyJWT library
-            from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
             # Build JWT claims - use empty string for None values to allow JWT generation
             client_id = self._client_id or ""
@@ -170,37 +192,14 @@ class StaticPrivateKeyAssertionProvider(JwtClientAssertionProvider):
                 "exp": int((now + timedelta(minutes=10)).timestamp()),
             }
 
-            # Determine algorithm based on key type and size/curve
-            algorithm = None
-            if isinstance(key, rsa.RSAPrivateKey):
-                key_size = key.key_size
-                if self._certificate is None or key_size <= 2048:
-                    algorithm = "RS256"
-                elif key_size <= 3072:
-                    algorithm = "RS384"
-                else:
-                    algorithm = "RS512"
-            elif isinstance(key, ec.EllipticCurvePrivateKey):
-                curve = key.curve
-                if isinstance(curve, ec.SECP256R1):
-                    algorithm = "ES256"
-                elif isinstance(curve, ec.SECP384R1):
-                    algorithm = "ES384"
-                elif isinstance(curve, ec.SECP521R1):
-                    algorithm = "ES512"
-                else:
-                    raise CredentialException(
-                        ErrorCode.NOT_SUPPORTED_WEB_KEY.value, f"Unsupported EC curve: {curve.name}"
-                    )
-            else:
-                raise CredentialException(ErrorCode.NOT_SUPPORTED_WEB_KEY.value, f"Not supported web key: {type(key)}")
-
-            # Sign with private key
-            return jwt.encode(claims, key, algorithm=algorithm)
+            return jwt.encode(claims, key, algorithm=_signing_algorithm(key, self._certificate))
 
         except ImportError as e:
             raise CredentialException(
                 error_message="PyJWT library is required. Install it with: pip install pyjwt", cause=e
             ) from e
         except Exception as e:
-            raise CredentialException(error_message=f"Failed to generate client assertion: {e}", cause=e) from e
+            failure = CredentialException(error_message=f"Failed to generate client assertion: {e}", cause=e)
+            if isinstance(e, CredentialException) and e.error_code == ErrorCode.NOT_SUPPORTED_WEB_KEY.value:
+                skip_credential_backoff(failure)
+            raise failure from e

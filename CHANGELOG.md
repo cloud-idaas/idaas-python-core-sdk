@@ -1,10 +1,13 @@
 # Changelog
 
-## Unreleased
+## Unreleased (0.0.9b0)
 
-### Prepared version
+- Back off failed credential refreshes using a monotonic clock and eligible Retry-After hints.
+- Keep explicit authorization failures and invalid sources from restoring old credentials. Isolate refreshes when the machine authentication method or its active source changes.
+- Preserve safe read-timeout and TLS diagnostics, and retain expiration diagnostics after discarding a rejected credential.
+- Keep warnings when required refreshes cannot deliver credentials.
 
-- Prepare 0.0.8b0 with Token HTTP timeout propagation and opt-in HTTPS proxy routing, including HTTP CONNECT proxies.
+## 0.0.8b0
 
 ### Added
 
