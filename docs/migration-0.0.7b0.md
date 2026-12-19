@@ -98,11 +98,11 @@ Provider 创建时固定传输和 UA；后续 HTTP 配置或替换只影响新�
 
 端点及凭据来源属于可信应用配置，不得从不可信请求直接选取。Core 对替换传输返回的非 2xx 状态同样报错，涵盖令牌、设备授权和内置实例元数据请求。
 
-Core 自动 UA 的标识为 `idaas-python-core-sdk/自身制品版本`。阿里云认证插件的 EIAM 请求保留官方 SDK UA，并组合适用的 Core 与 `idaas-python-core-alibabacloud-authentication-plugin/自身制品版本`。附 Python／运行时、OS、架构信息。版本读取失败时使用 `unknown`。
+Core 自动 UA 的标识为 `idaas-python-core-sdk/自身制品版本 Python/<版本> OS(<系统>; <架构>)`。从 `0.0.10b0` 起，下游 SDK（PAM Client、阿里云认证插件及三云 Akless 适配包）直接将自身 `<repo>/<自身制品版本>` 置于 Core 之前作为起始标识，不再附带官方 Tea/AlibabaCloud 前缀。版本读取失败时使用 `unknown`。
 
-hostname 默认使用本机名，`userAgentHostname` 指定别名；`userAgentHostnameEnabled: false` 优先关闭。应用名、应用版本及部署标签未配置时不发送。不通过外部请求探测 hostname；自动获取失败时省略。
+hostname 默认使用本机名，`userAgentHostname` 指定别名；`userAgentHostnameEnabled: false` 优先关闭。应用名、应用版本及部署标签未配置时不发送，配置时按 `[A-Za-z0-9._+-]` 清洗（单字段最多 128 字符，完整请求头预算 512 字节，超长逆序裁减）。不通过外部请求探测 hostname；自动获取失败时省略。
 
-`userAgentExtra` 默认追加；`userAgent` 为完整替换，保留原义，Core 不强制补回默认字段。插件沿用官方客户端追加语义。参与同一请求的包装 SDK 可以通过编程配置 `user_agent_components=((仓库名, 自身版本), ...)` 交付适用组件，同仓同版本去重，不同版本保留；仅导入或安装的 SDK 不自动加入。组件不通过令牌传播到其它请求，UA 合成不会增加认证次数。调用方显式非法请求头字符会报配置错误。
+`userAgentExtra` 默认追加；`userAgent` 为完整替换。参与同一请求的包装 SDK 可通过 `primary_component=(仓库名, 自身版本)` 与 `user_agent_components` 组合适用组件，同仓同版本去重；仅导入或安装的 SDK 不自动加入，组件不跨共享 Core 取票请求传播。非法覆盖值或显式非法请求头字符记录 `WARN` 日志并回退到默认生成值，不再阻断认证。
 
 ## 错误兼容
 

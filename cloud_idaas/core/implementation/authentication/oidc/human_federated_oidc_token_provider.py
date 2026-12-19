@@ -1,5 +1,6 @@
 """Device authorization sessions usable as sources for OIDC client authentication."""
 
+import hashlib
 import logging
 import math
 import sys
@@ -10,13 +11,14 @@ from asyncio import CancelledError
 from concurrent.futures import CancelledError as FutureCancelledError
 from copy import copy
 from datetime import datetime, timezone
-from typing import Callable, Optional, Union
+from typing import Callable, NamedTuple, Optional
 from urllib.parse import urlsplit
+from weakref import WeakSet, WeakValueDictionary
 
-from cloud_idaas.core._safe_exception import CONNECT_FAILURE_CODES
 from cloud_idaas.core.cache import RefreshResult, StaleValueBehavior
 from cloud_idaas.core.cache._refresh_failure import RefreshFailure, _FallbackRefreshResult
 from cloud_idaas.core.credential import IDaaSTokenResponse
+from cloud_idaas.core.error_classifier import is_retryable_error
 from cloud_idaas.core.exceptions import (
     ClientException,
     ConfigException,
@@ -35,6 +37,37 @@ from cloud_idaas.core.provider import IDaaSCredentialProvider
 from cloud_idaas.core.util._safe_text import safe_text
 
 logger = logging.getLogger(__name__)
+
+
+class _SessionRefresh(NamedTuple):
+    token: IDaaSTokenResponse
+    failure: Optional[RefreshFailure] = None
+    retained: bool = False
+
+
+class _TargetMarker(threading.Event):
+    def __init__(self, application: str, scope: str, owner: threading.Event):
+        super().__init__()
+        self.application = application
+        self.scope = scope
+        self.owner = owner
+
+
+class _Login:
+    """Only revocation signals are shared. Providers own their cache and lifecycle."""
+
+    def __init__(self) -> None:
+        self.revoked = threading.Event()
+        self.targets: WeakSet[_TargetMarker] = WeakSet()
+        self.rejected: set[bytes] = set()
+
+
+_login_lock = threading.Lock()
+_logins: WeakValueDictionary[tuple[tuple[tuple[str, str], ...], str], _Login] = WeakValueDictionary()
+
+
+def _generation(token: IDaaSTokenResponse) -> bytes:
+    return hashlib.sha256((token.refresh_token or token.access_token or "").encode()).digest()
 
 
 def _require_terminal() -> None:
@@ -93,6 +126,7 @@ class HumanFederatedOidcTokenProvider(AbstractRefreshedCredentialProvider[IDaaST
         self._session_id: Optional[str] = None
         self._rejected_refresh: Optional[str] = None
         self._loaded = False
+        self._login = _Login()
         self._session = HumanSessionCache(
             {
                 "instanceId": idaas_instance_id,
@@ -135,7 +169,61 @@ class HumanFederatedOidcTokenProvider(AbstractRefreshedCredentialProvider[IDaaST
     def close(self) -> None:
         """Stop polling and refresh; idempotent and safe during device authorization."""
         self._stopped.set()
+        with _login_lock:
+            for target in list(self._login.targets):
+                if target.owner is self._stopped:
+                    target.set()
         super().close()
+
+    def _bind_login(self, snapshot: SessionSnapshot) -> None:
+        token, session_id = snapshot
+        key = (tuple(sorted(self._session.identity.items())), session_id)
+        with _login_lock:
+            state = _logins.get(key)
+            # A late rotation can restore the login, never its previously issued targets.
+            if state is None or (state.revoked.is_set() and _generation(token) not in state.rejected):
+                state = _logins[key] = _Login()
+            self._login = state
+            self._session_id = session_id
+
+    def _target_revocation(self, application: str, scope: str) -> threading.Event:
+        """Associate cached and in-flight target tokens with the active login."""
+        with _login_lock:
+            self._ensure_open()
+            if self._login.revoked.is_set():
+                raise CredentialException("HumanLoginRequired", "Human authentication required")
+            marker = _TargetMarker(application, scope, self._stopped)
+            self._login.targets.add(marker)
+            return marker
+
+    def _deny_target(self, application: str, scope: str, marker: threading.Event, error: ClientException) -> None:
+        denial = (error.status_code, error.error_code)
+        with _login_lock:
+            if marker.is_set() or marker not in self._login.targets:
+                return
+            for target in list(self._login.targets):
+                if target.application != application:
+                    continue
+                if denial == (403, "application_disabled") or (
+                    denial == (404, "scope_not_found") and target.scope == scope
+                ):
+                    target.set()
+
+    def _retire_login(self) -> None:
+        persisted = self._persisted_session
+        if persisted and persisted[1] != self._session_id:
+            # A previous login may still be on disk after a failed cache write.
+            persisted = None
+        with _login_lock:
+            if self._last_token is not None:
+                self._login.rejected.add(_generation(self._last_token))
+            if persisted:
+                self._login.rejected.add(_generation(persisted[0]))
+            self._login.revoked.set()
+            for target in list(self._login.targets):
+                target.set()
+        if persisted:
+            self._session.discard(persisted)
 
     def _ensure_open(self) -> None:
         if self._stopped.is_set():
@@ -151,7 +239,7 @@ class HumanFederatedOidcTokenProvider(AbstractRefreshedCredentialProvider[IDaaST
                     # Recovery can fail independently of the rejected session.
                     vars(error)["_rejected_cached_value"] = True
                 raise
-        token, failure = acquired if isinstance(acquired, tuple) else (acquired, None)
+        token = acquired.token
         self._ensure_open()
         self._last_token = copy(token)
         if token.refresh_token != self._rejected_refresh:
@@ -166,20 +254,27 @@ class HumanFederatedOidcTokenProvider(AbstractRefreshedCredentialProvider[IDaaST
             datetime.fromtimestamp(expiry - lifetime / 3, timezone.utc),
             datetime.fromtimestamp(expiry, timezone.utc),
         )
-        return _FallbackRefreshResult(result, failure) if failure is not None else result
+        if acquired.failure is not None:
+            result = _FallbackRefreshResult(result, acquired.failure)
+        result._retained_rotation = acquired.retained
+        result._revocation = self._login.revoked
+        return result
 
-    def _acquire(self) -> Union[IDaaSTokenResponse, tuple[IDaaSTokenResponse, RefreshFailure]]:
+    def _acquire(self) -> _SessionRefresh:
         from_disk = not self._loaded
         if from_disk:
             snapshot = self._session.read()
             if snapshot:
-                self._last_token, self._session_id = snapshot
+                self._bind_login(snapshot)
+                self._last_token = snapshot[0]
                 self._persisted_session = snapshot
             self._loaded = True
-            if self._last_token and self._is_fresh(self._last_token):
-                return self._last_token
+            if self._last_token and not self._login.revoked.is_set() and self._is_fresh(self._last_token):
+                return _SessionRefresh(self._last_token)
         previous = self._last_token
         if previous and previous.refresh_token:
+            if self._login.revoked.is_set():
+                self._rejected_refresh = previous.refresh_token
             if self._rejected_refresh != previous.refresh_token:
                 try:
                     return self._refresh_session(previous, from_disk=from_disk)
@@ -190,29 +285,46 @@ class HumanFederatedOidcTokenProvider(AbstractRefreshedCredentialProvider[IDaaST
             latest = self._recover_rotation(previous)
             if latest:
                 return latest
+            self._retire_login()
+        return _SessionRefresh(self._new_login())
+
+    def _new_login(self) -> IDaaSTokenResponse:
         token = self._authorize()
         self._ensure_open()
         self._rejected_refresh = None
-        self._session_id = uuid.uuid4().hex
-        if self._session.write(token, self._session_id):
-            self._persisted_session = (token, self._session_id)
+        session_id = uuid.uuid4().hex
+        self._bind_login((token, session_id))
+        if self._session.write(token, session_id):
+            self._persisted_session = (token, session_id)
         return token
 
-    def _recover_rotation(
-        self, previous: IDaaSTokenResponse
-    ) -> Optional[Union[IDaaSTokenResponse, tuple[IDaaSTokenResponse, RefreshFailure]]]:
+    def _recover_rotation(self, previous: IDaaSTokenResponse) -> Optional[_SessionRefresh]:
         snapshot = self._session.read()
         if not snapshot or snapshot[1] != self._session_id:
             return None
         latest = snapshot[0]
         if not latest.refresh_token or latest.refresh_token == previous.refresh_token:
             return None
-        if self._persisted_session and snapshot[1] == self._persisted_session[1]:
-            if latest.refresh_token == self._persisted_session[0].refresh_token:
-                return None
+        if (
+            self._persisted_session
+            and snapshot[1] == self._persisted_session[1]
+            and latest.refresh_token == self._persisted_session[0].refresh_token
+        ):
+            return None
+        previously_revoked = self._login.revoked.is_set()
+        self._bind_login(snapshot)
+        if self._login.revoked.is_set():
+            return None
         self._persisted_session = snapshot
-        if self._is_fresh(latest):
-            return latest
+        fresh = self._is_fresh(latest)
+        recovered = _SessionRefresh(latest)
+        if not previously_revoked:
+            recovered = self._preserve_longer_assertion(previous, latest)
+            latest = recovered.token
+            if latest is not snapshot[0] and self._session.write(latest, snapshot[1], snapshot):
+                self._persisted_session = (latest, snapshot[1])
+        if fresh:
+            return recovered
         self._last_token = latest
         try:
             return self._refresh_session(latest, from_disk=True)
@@ -222,21 +334,36 @@ class HumanFederatedOidcTokenProvider(AbstractRefreshedCredentialProvider[IDaaST
             self._rejected_refresh = latest.refresh_token
             return None
 
-    def _refresh_session(
-        self, previous: IDaaSTokenResponse, *, from_disk: bool
-    ) -> Union[IDaaSTokenResponse, tuple[IDaaSTokenResponse, RefreshFailure]]:
+    @staticmethod
+    def _preserve_longer_assertion(previous: IDaaSTokenResponse, token: IDaaSTokenResponse) -> _SessionRefresh:
+        # Rotation and assertion lifetime are independent within the same login.
+        if previous.expires_at is not None and token.expires_at is not None:
+            # A recovered refresh token remains usable even if the assertion
+            # stored alongside it has expired. Keep the active assertion as
+            # the comparison point for the ensuing refresh.
+            if token.expires_at < previous.expires_at and time.time() < previous.expires_at:
+                retained = copy(previous)
+                retained.refresh_token = token.refresh_token
+                return _SessionRefresh(retained, retained=True)
+        return _SessionRefresh(token)
+
+    def _refresh_session(self, previous: IDaaSTokenResponse, *, from_disk: bool) -> _SessionRefresh:
         if not previous.refresh_token:
             raise CredentialException("InvalidTokenResponse", "Missing session refresh token")
         try:
             token = OAuth2TokenUtil.refresh_token(self.client_id, previous.refresh_token, self.token_endpoint)
         except (ServerException, ClientException, HttpException) as error:
             if from_disk and self._can_use_disk_fallback(previous, error):
-                logger.info("Using valid persisted human session after a transient refresh failure")
-                return previous, RefreshFailure.from_error(error)
+                logger.info("Retaining persisted human session deadline after a transient refresh failure")
+                return _SessionRefresh(previous, RefreshFailure.from_error(error))
             raise
         self._validate_token(token)
+        if token.expires_at is None or token.expires_at <= time.time():
+            raise CredentialException("InvalidTokenResponse", "Human session refresh has expired")
         if token.refresh_token is None:
             token.refresh_token = previous.refresh_token
+        refreshed = self._preserve_longer_assertion(previous, token)
+        token = refreshed.token
         self._ensure_open()
         self._rejected_refresh = None
         # A missed write leaves the disk generation behind the in-memory refresh token.
@@ -245,19 +372,22 @@ class HumanFederatedOidcTokenProvider(AbstractRefreshedCredentialProvider[IDaaST
             token, self._session_id, self._persisted_session, only_if_missing=self._persisted_session is None
         ):
             self._persisted_session = (token, self._session_id)
-        return token
+        return refreshed
 
-    def _can_use_disk_fallback(self, token: IDaaSTokenResponse, error: Exception) -> bool:
-        if self._stale_value_behavior != StaleValueBehavior.LENIENT:
-            return False
-        if token.expires_at is None or time.time() >= token.expires_at:
-            return False
-        if isinstance(error, (ClientException, ServerException)) and error.status_code is not None:
-            status = error.status_code
-            return status in (408, 429) or 500 <= status < 600
-        if isinstance(error, ClientException):
-            return isinstance(error.error_code, str) and error.error_code in CONNECT_FAILURE_CODES
-        return isinstance(error, (ServerException, HttpException))
+    @staticmethod
+    def _can_use_disk_fallback(token: IDaaSTokenResponse, error: Exception) -> bool:
+        # The coordinator retains the deadline even in STRICT mode. It rejects expired
+        # values before commit and checks the delivery policy separately on each read.
+        return token.expires_at is not None and is_retryable_error(error)
+
+    def _needs_warmup_retry(self) -> bool:
+        cache = self.get_cached_result_supplier()
+        coordinator = cache._refresh_coordinator
+        return cache._cached_value is None or (
+            self._stale_value_behavior == StaleValueBehavior.STRICT
+            and coordinator is not None
+            and coordinator.is_cooling()
+        )
 
     @staticmethod
     def _is_fresh(token: IDaaSTokenResponse) -> bool:

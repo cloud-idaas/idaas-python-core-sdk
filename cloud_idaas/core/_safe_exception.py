@@ -4,6 +4,7 @@ import re
 
 from cloud_idaas.core.constants import ErrorCode
 from cloud_idaas.core.exceptions import CacheException, ClientException, CredentialException, ServerException
+from cloud_idaas.core.http._retry_hint import copy_retry_metadata
 
 _CONNECT_FAILURE_MESSAGES = {
     ErrorCode.CONNECT_TIME_OUT.value: "Connect Timeout",
@@ -30,29 +31,51 @@ _MESSAGES = {
     "access_denied": "Access denied",
     "unsupported_grant_type": "Unsupported grant type",
 }
-_REQUEST_ID = re.compile(
-    r"(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|req[_-][A-Za-z0-9_-]{1,124})"
-)
+_BOUNDED_ERROR_CODE = re.compile(r"(?:[A-Za-z][A-Za-z0-9._:-]{0,127}|[3-5][0-9]{2})")
+_NUMERIC_STATUS_CODE = re.compile(r"[3-5][0-9]{2}")
+_REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+
+
+def _unwrap_source(exception):
+    source = exception
+    visited: set[int] = set()
+    for _ in range(8):
+        if not isinstance(source, (CacheException, CredentialException)) or id(source) in visited:
+            break
+        visited.add(id(source))
+        if source.cause is None:
+            break
+        source = source.cause
+    return source
+
+
+def _normalize_bounded_code(raw_code):
+    if isinstance(raw_code, ErrorCode):
+        raw_code = raw_code.value
+    elif type(raw_code) is int and 300 <= raw_code <= 599:
+        raw_code = str(raw_code)
+    if isinstance(raw_code, str) and _BOUNDED_ERROR_CODE.fullmatch(raw_code) is not None:
+        return raw_code
+    return None
 
 
 def wrap_safe_exception(exception, wrapper_type, message):
     """Retain a classified SDK failure without copying raw messages, contexts, or tracebacks."""
-    source = exception
-    if isinstance(source, (CacheException, CredentialException)):
-        source = source.cause
+    source = _unwrap_source(exception)
     if not isinstance(source, (ClientException, ServerException)):
         if wrapper_type is CacheException and isinstance(exception, CredentialException):
             cause = CredentialException(error_message="Credential acquisition failed")
             return wrapper_type(error_message=message, cause=cause)
         return wrapper_type(error_message=message)
-    code = source.error_code
     status = getattr(source, "status_code", None)
     if type(status) is not int or not 300 <= status <= 599:
         status = None
-    detail = _MESSAGES.get(code) if isinstance(code, str) else None
-    if detail is None:
-        if isinstance(code, str) and re.fullmatch(r"[3-5][0-9]{2}", code):
+    code = _normalize_bounded_code(source.error_code)
+    if code is not None:
+        if status is None and _NUMERIC_STATUS_CODE.fullmatch(code) is not None:
             status = int(code)
+        detail = _MESSAGES.get(code, "HTTP request failed")
+    else:
         if status is None:
             return wrapper_type(error_message=message)
         code = str(status)
@@ -62,12 +85,15 @@ def wrap_safe_exception(exception, wrapper_type, message):
         request_id = None
     error_type = (
         ServerException
-        if code == ErrorCode.READ_TIME_OUT.value or (status is not None and status >= 500)
+        if isinstance(source, ServerException)
+        or code == ErrorCode.READ_TIME_OUT.value
+        or (status is not None and status >= 500)
         else ClientException
     )
     cause = error_type(code, detail, request_id)
     cause.status_code = status
+    copy_retry_metadata(source, cause)
     failure = wrapper_type(error_code=code, error_message=message, cause=cause)
     failure.request_id = request_id
     failure.status_code = status
-    return failure
+    return copy_retry_metadata(exception, copy_retry_metadata(source, failure))

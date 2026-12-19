@@ -15,7 +15,11 @@ from cloud_idaas.core.exceptions import (
     CredentialException,
 )
 from cloud_idaas.core.http._diagnostics import call_external, request_secrets
-from cloud_idaas.core.http._response import read_success_response_body
+from cloud_idaas.core.http._response import (
+    check_pop_embedded_auth_error,
+    extract_wire_request_id,
+    read_success_response_body,
+)
 from cloud_idaas.core.http._token_exchange_methods import _TokenExchangeMethods
 from cloud_idaas.core.http.content_type import ContentType
 from cloud_idaas.core.http.default_http_client import HttpClientFactory
@@ -24,15 +28,13 @@ from cloud_idaas.core.http.http_method import HttpMethod
 from cloud_idaas.core.http.http_request import Builder, HttpRequest
 from cloud_idaas.core.http.http_response import HttpResponse
 from cloud_idaas.core.util._authentication_validation import validate_pca_certificates
-from cloud_idaas.core.util._safe_text import safe_text
 from cloud_idaas.core.util.json_util import JSONUtil
 from cloud_idaas.core.util.plugin_credential_provider_util import PluginCredentialProviderUtil
 
 
 def _invalid_response(code: str, message: str, response: HttpResponse, secrets: tuple[str, ...]) -> CredentialException:
-    headers = {key.lower(): value for key, value in (response.headers or {}).items()}
-    request_id = headers.get("x-acs-request-id") or headers.get("x-request-id") or headers.get("request-id")
-    return CredentialException(code, message, request_id=safe_text(request_id, secrets))
+    request_id = extract_wire_request_id(None, response.headers, secrets)
+    return CredentialException(code, message, request_id=request_id)
 
 
 class OAuth2TokenUtil(_TokenExchangeMethods):
@@ -182,8 +184,12 @@ class OAuth2TokenUtil(_TokenExchangeMethods):
         secrets = request_secrets(request)
         started = time.time()
         response = HttpClientFactory.send(request, http_client)
+        raw_body = read_success_response_body(response, secrets) or ""
+        pop_failure = check_pop_embedded_auth_error(response.status_code, raw_body, response.headers, secrets)
+        if pop_failure is not None:
+            raise pop_failure
         try:
-            data = JSONUtil.parse_object(read_success_response_body(response, secrets) or "", dict)
+            data = JSONUtil.parse_object(raw_body, dict)
             if not isinstance(data, dict):
                 raise ValueError()
             token = IDaaSTokenResponse.from_dict(data)
@@ -393,8 +399,12 @@ class OAuth2TokenUtil(_TokenExchangeMethods):
 
         secrets = request_secrets(request)
         response = HttpClientFactory.send(request)
+        raw_body = read_success_response_body(response, secrets) or ""
+        pop_failure = check_pop_embedded_auth_error(response.status_code, raw_body, response.headers, secrets)
+        if pop_failure is not None:
+            raise pop_failure
         try:
-            fields = JSONUtil.parse_object(read_success_response_body(response, secrets) or "", dict)
+            fields = JSONUtil.parse_object(raw_body, dict)
             if any(key in fields and fields[key] is None for key in ("expires_in", "expires_at", "interval")):
                 raise ValueError()
             device = DeviceCodeResponse.from_dict(fields)

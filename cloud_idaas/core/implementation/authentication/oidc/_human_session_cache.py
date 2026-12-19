@@ -104,10 +104,29 @@ class HumanSessionCache:
         datetime.fromtimestamp(token.expires_at - token.expires_in / 3, timezone.utc)
         return token
 
+    def discard(self, expected: SessionSnapshot) -> None:
+        """Remove only the rejected generation, never a concurrent rotation or login."""
+        try:
+            path = self._location()
+            directory = self._directory(path, False)
+            try:
+                self._lock_directory(directory)
+                if self.read() == expected:
+                    os.unlink(path.name, dir_fd=directory)
+            finally:
+                os.close(directory)
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError):
+            logger.warning("human_cache_invalidation_failed")
+
     def write(
-        self, token: IDaaSTokenResponse, session_id: Optional[str] = None,
+        self,
+        token: IDaaSTokenResponse,
+        session_id: Optional[str] = None,
         expected: Optional[SessionSnapshot] = None,
-        *, only_if_missing: bool = False,
+        *,
+        only_if_missing: bool = False,
     ) -> bool:
         try:
             return self._write(token, session_id or uuid.uuid4().hex, expected, only_if_missing)

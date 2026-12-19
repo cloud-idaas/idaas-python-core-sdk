@@ -2,10 +2,11 @@
 IDaaS Python SDK - Default HTTP Client Implementation
 """
 
+import logging
 import os
 import ssl
 import threading
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import CancelledError
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -24,13 +25,48 @@ from cloud_idaas.core.exceptions import (
 from cloud_idaas.core.http._deadline_request import cancellation_event, interruptible_send, request_with_deadline
 from cloud_idaas.core.http._diagnostics import call_external, request_secrets
 from cloud_idaas.core.http._environment_proxy import resolve_proxies, select_proxy
-from cloud_idaas.core.http._response import custom_response_error, handle_response, response_error
+from cloud_idaas.core.http._response import (
+    check_pop_embedded_auth_error,
+    custom_response_error,
+    handle_response,
+    response_error,
+)
 from cloud_idaas.core.http._retry_hint import skip_credential_backoff
 from cloud_idaas.core.http._transport_errors import transport_failure
 from cloud_idaas.core.http.content_type import ContentType
 from cloud_idaas.core.http.http_client import HttpClient, _HttpTransport
 from cloud_idaas.core.http.http_request import HttpRequest
 from cloud_idaas.core.http.http_response import HttpResponse
+
+logger = logging.getLogger(__name__)
+
+
+def _resolve_user_agent_header(
+    raw_headers: Optional[Mapping[str, Any]],
+    default_supplier: Callable[[], str],
+) -> str:
+    """Normalize duplicate/case-variant User-Agent headers or fall back to default UA."""
+    from cloud_idaas.core.config.user_agent_config import UserAgentConfig
+
+    if not raw_headers:
+        return default_supplier()
+    ua_values = [value for key, value in raw_headers.items() if key.lower() == "user-agent"]
+    if not ua_values:
+        return default_supplier()
+    if len(ua_values) > 1:
+        logger.warning("Multiple User-Agent headers provided; normalizing to a single User-Agent header")
+    last_valid = None
+    for raw in ua_values:
+        for candidate in raw if isinstance(raw, list) else [raw]:
+            normalized = UserAgentConfig.normalize_user_agent_override(candidate)
+            if normalized is not None:
+                last_valid = normalized
+            elif candidate is not None:
+                logger.warning("Invalid explicit User-Agent header value ignored")
+    if last_valid is not None:
+        return last_valid
+    logger.warning("Invalid explicit User-Agent header; falling back to default User-Agent")
+    return default_supplier()
 
 
 def _get_ca_bundle() -> Optional[str]:
@@ -238,6 +274,8 @@ class DefaultHttpClient(HttpClient):
 
         if request.headers:
             for key, values in request.headers.items():
+                if key.lower() == "user-agent":
+                    continue
                 # Support both list and string values
                 if isinstance(values, list):
                     headers[key] = ",".join(values) if values else ""
@@ -247,15 +285,7 @@ class DefaultHttpClient(HttpClient):
         if request.content_type:
             headers[HttpConstants.CONTENT_TYPE_HEADER] = str(request.content_type)
 
-        from cloud_idaas.core.config.user_agent_config import UserAgentConfig
-
-        ua_keys = [key for key in headers if key.lower() == "user-agent"]
-        if len(ua_keys) > 1:
-            raise ConfigException("InvalidUserAgent", "Only one User-Agent header is allowed")
-        if ua_keys:
-            UserAgentConfig.validate_header(headers[ua_keys[0]])
-        else:
-            headers["User-Agent"] = HttpClientFactory.get_user_agent()
+        headers["User-Agent"] = _resolve_user_agent_header(request.headers, HttpClientFactory.get_user_agent)
 
         return headers
 
@@ -367,45 +397,41 @@ class HttpClientFactory:
     @classmethod
     def configure(cls, configuration: Optional[HttpConfiguration]) -> None:
         """Store a validated snapshot of the HTTP and User-Agent configuration."""
-        from cloud_idaas.core.config import UserAgentConfig
         from cloud_idaas.core.util.validator_util import ValidatorUtil
 
         candidate = HttpConfiguration.copy(configuration) if configuration is not None else None
         ValidatorUtil.validate_http_config(candidate)
-        UserAgentConfig.get_user_agent_message(candidate)
         with cls._lock:
             cls._configuration = candidate
             cls._singleton_client = None
 
     @classmethod
-    def get_user_agent(cls, *, components: Iterable[tuple[str, str]] = ()) -> str:
+    def get_user_agent(
+        cls,
+        *,
+        components: Iterable[tuple[str, str]] = (),
+        primary_component: Optional[tuple[str, str]] = None,
+    ) -> str:
         """Build the User-Agent for the active configuration, including optional SDK components."""
         from cloud_idaas.core.config.user_agent_config import UserAgentConfig
 
         context = cls._request_context.get()
         if context is not None:
-            if not components:
+            if not components and primary_component is None:
                 return context.user_agent
             configuration = context.configuration
         else:
             with cls._lock:
                 configuration = cls._configuration
-        return UserAgentConfig.get_user_agent_message(configuration, components=components)
+        return UserAgentConfig.get_user_agent_message(
+            configuration, components=components, primary_component=primary_component
+        )
 
     @classmethod
     def prepare_request(cls, request: HttpRequest) -> HttpRequest:
-        """Validate or add one User-Agent header and return the same request."""
-        from cloud_idaas.core.config.user_agent_config import UserAgentConfig
-
-        headers = dict(request.headers or {})
-        keys = [key for key in headers if key.lower() == "user-agent"]
-        if len(keys) > 1:
-            raise ConfigException("InvalidUserAgent", "Only one User-Agent header is allowed")
-        if keys:
-            value = headers[keys[0]]
-            UserAgentConfig.validate_header(",".join(value) if isinstance(value, list) else value)
-        else:
-            headers["User-Agent"] = [cls.get_user_agent()]
+        """Normalize or add one User-Agent header and return the same request."""
+        headers = {key: value for key, value in (request.headers or {}).items() if key.lower() != "user-agent"}
+        headers["User-Agent"] = [_resolve_user_agent_header(request.headers, cls.get_user_agent)]
         request.headers = headers
         return request
 
@@ -430,6 +456,10 @@ class HttpClientFactory:
             raise HttpException("Transport returned an invalid HTTP status")
         if not 200 <= status < 300:
             raise custom_response_error(response, status, secrets)
+        if type(response) is HttpResponse and status == 200:
+            pop_failure = check_pop_embedded_auth_error(status, response.body, response.headers, secrets)
+            if pop_failure is not None:
+                raise pop_failure
         return response
 
     @classmethod

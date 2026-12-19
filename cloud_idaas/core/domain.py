@@ -58,6 +58,24 @@ class ErrResponse:
             result["request_id"] = self.request_id
         return result
 
+    @staticmethod
+    def _first_code(data: dict) -> Optional[str]:
+        for key in ("error", "error_code", "Code", "code"):
+            value = data.get(key)
+            if isinstance(value, str) and value:
+                return value
+            if type(value) is int and 300 <= value <= 599:
+                return str(value)
+        return None
+
+    @staticmethod
+    def _first_str(data: dict, *keys: str) -> Optional[str]:
+        for key in keys:
+            value = data.get(key)
+            if isinstance(value, str) and value:
+                return value
+        return None
+
     @classmethod
     def from_dict(cls, data: dict) -> "ErrResponse":
         """
@@ -69,10 +87,12 @@ class ErrResponse:
         Returns:
             A new ErrResponse instance.
         """
+        if not isinstance(data, dict):
+            return cls()
         return cls(
-            error=data.get("error") or data.get("Code"),
-            error_description=data.get("error_description") or data.get("Message"),
-            request_id=data.get("request_id") or data.get("RequestId"),
+            error=cls._first_code(data),
+            error_description=cls._first_str(data, "error_description", "Message", "message"),
+            request_id=cls._first_str(data, "request_id", "RequestId", "requestId"),
         )
 
     def __repr__(self) -> str:

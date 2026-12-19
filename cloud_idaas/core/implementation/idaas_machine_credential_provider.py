@@ -20,7 +20,7 @@ from cloud_idaas.core.cache.refresh_result import RefreshResult
 from cloud_idaas.core.cache.stale_value_behavior import StaleValueBehavior
 from cloud_idaas.core.constants import ErrorCode, TokenAuthnMethod
 from cloud_idaas.core.credential import IDaaSCredential, IDaaSTokenResponse
-from cloud_idaas.core.exceptions import CredentialException
+from cloud_idaas.core.exceptions import ClientException, CredentialException
 from cloud_idaas.core.http._diagnostics import read_credential_source
 from cloud_idaas.core.http._retry_hint import skip_credential_backoff
 from cloud_idaas.core.http.default_http_client import HttpClientFactory
@@ -387,14 +387,28 @@ class IDaaSMachineCredentialProvider(AbstractRefreshedCredentialProvider[IDaaSCr
             return assertion
 
         assertion = read_credential_source(read_assertion)
-        return self._request_token(
-            OAuth2TokenUtil.get_token_with_oidc_federated_credential,
-            self._client_id,
-            name,
-            assertion,
-            self._token_endpoint,
-            self._scope,
+        marker = (
+            provider._target_revocation(self._client_id, self._scope)
+            if isinstance(provider, HumanFederatedOidcTokenProvider)
+            else None
         )
+        try:
+            response = self._request_token(
+                OAuth2TokenUtil.get_token_with_oidc_federated_credential,
+                self._client_id,
+                name,
+                assertion,
+                self._token_endpoint,
+                self._scope,
+            )
+        except ClientException as error:
+            if marker is not None and isinstance(provider, HumanFederatedOidcTokenProvider):
+                provider._deny_target(self._client_id, self._scope, marker, error)
+            raise
+        if marker is not None:
+            response = copy(response)
+            vars(response)["_target_revocation"] = marker
+        return response
 
     def _token_with_pca(self, settings: _AuthenticationSettings) -> IDaaSTokenResponse:
         name = settings.federated_credential_name
@@ -450,7 +464,9 @@ class IDaaSMachineCredentialProvider(AbstractRefreshedCredentialProvider[IDaaSCr
         stale_time = datetime.fromtimestamp(max(0.0, deadline - ttl / 5), tz=timezone.utc)
         prefetch_time = datetime.fromtimestamp(max(0.0, deadline - ttl / 3), tz=timezone.utc)
 
-        return RefreshResult(token_response, stale_time, prefetch_time, expires_at)
+        result: RefreshResult[IDaaSCredential] = RefreshResult(token_response, stale_time, prefetch_time, expires_at)
+        result._revocation = vars(token_response).pop("_target_revocation", None)
+        return result
 
     @staticmethod
     def builder() -> "IDaaSMachineCredentialProviderBuilder":

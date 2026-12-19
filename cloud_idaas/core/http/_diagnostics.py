@@ -95,7 +95,9 @@ def _safe_http_status(status) -> Optional[int]:
 
 def _safe_request_id(request_id, secrets: tuple[str, ...]) -> Optional[str]:
     public_id = safe_text(request_id, secrets)
-    if public_id != request_id or not isinstance(public_id, str) or len(public_id) > 128:
+    if public_id != request_id or not isinstance(public_id, str):
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", public_id):
         return None
     return public_id
 
@@ -114,7 +116,7 @@ def _public_http_error(
     public_code = safe_text(code, secrets)
     if (
         not isinstance(public_code, str)
-        or re.fullmatch(r"(?:[A-Za-z][A-Za-z0-9_.-]{0,127}|[1-5][0-9]{2})", public_code) is None
+        or re.fullmatch(r"(?:[A-Za-z][A-Za-z0-9._:-]{0,127}|[3-5][0-9]{2})", public_code) is None
     ):
         public_code = str(status or "OAuthRequestFailed")
     return category(
