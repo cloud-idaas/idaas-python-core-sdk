@@ -2,6 +2,7 @@
 Tests for DefaultHttpClient class
 """
 
+import logging
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
@@ -21,6 +22,13 @@ class TestDefaultHttpClient(unittest.TestCase):
     def setUp(self):
         """Set up test fixtures"""
         HttpClientFactory.reset()
+
+    def test_user_agent_header_type_hints_resolve(self):
+        from typing import get_type_hints
+
+        from cloud_idaas.core.http.default_http_client import _resolve_user_agent_header
+
+        self.assertIs(get_type_hints(_resolve_user_agent_header)["return"], str)
 
     def test_client_initialization(self):
         """Test client initialization with default timeouts"""
@@ -97,7 +105,7 @@ class TestDefaultHttpClient(unittest.TestCase):
                 create_manager = client._new_request_manager
                 entered, release = Event(), Event()
 
-                def create_after_close(selected_route):
+                def create_after_close(selected_route, entered=entered, release=release, create_manager=create_manager):
                     entered.set()
                     self.assertTrue(release.wait(5))
                     return create_manager(selected_route)
@@ -166,9 +174,12 @@ class TestDefaultHttpClient(unittest.TestCase):
             self.assertIn("sample-sdk/1.0", user_agent.split())
             self.assertIn("app/bound-app", user_agent.split())
             self.assertNotIn("sample-sdk/1.0", HttpClientFactory.get_user_agent().split())
+            primary_ua = HttpClientFactory.get_user_agent(primary_component=("primary-sdk", "2.0"))
+            self.assertTrue(primary_ua.startswith("primary-sdk/2.0 idaas-python-core-sdk/"))
+            self.assertIn("app/bound-app", primary_ua.split())
 
     @patch("cloud_idaas.core.http.default_http_client.urllib3.PoolManager")
-    def test_explicit_user_agent_is_preserved_case_insensitively(self, mock_pool_manager):
+    def test_explicit_user_agent_is_normalized_case_insensitively(self, mock_pool_manager):
         mock_pool_manager.return_value.request.return_value = MagicMock(status=200, data=b"{}")
         request = (
             Builder()
@@ -179,8 +190,36 @@ class TestDefaultHttpClient(unittest.TestCase):
         )
         DefaultHttpClient().send(request)
         headers = mock_pool_manager.return_value.request.call_args.kwargs["headers"]
-        self.assertEqual(headers["user-agent"], "caller/1.0")
-        self.assertNotIn("User-Agent", headers)
+        self.assertEqual(headers["User-Agent"], "caller/1.0")
+        self.assertNotIn("user-agent", headers)
+
+    @patch("cloud_idaas.core.http.default_http_client.urllib3.PoolManager")
+    def test_duplicate_and_invalid_explicit_user_agent_headers_fall_back_safely(self, mock_pool_manager):
+        mock_pool_manager.return_value.request.return_value = MagicMock(status=200, data=b"{}")
+        request = (
+            Builder()
+            .http_method(HttpMethod.POST)
+            .url("https://example.com/token")
+            .headers({"user-agent": ["first/1.0"], "User-Agent": ["second/2.0"]})
+            .build()
+        )
+        with self.assertLogs("cloud_idaas.core.http.default_http_client", level=logging.WARNING):
+            DefaultHttpClient().send(request)
+        headers = mock_pool_manager.return_value.request.call_args.kwargs["headers"]
+        self.assertEqual([k for k in headers if k.lower() == "user-agent"], ["User-Agent"])
+        self.assertEqual(headers["User-Agent"], "second/2.0")
+
+        invalid_req = (
+            Builder()
+            .http_method(HttpMethod.POST)
+            .url("https://example.com/token")
+            .headers({"user-agent": ["valid/1.0"], "User-Agent": ["bad\r\nHeader: x"]})
+            .build()
+        )
+        with self.assertLogs("cloud_idaas.core.http.default_http_client", level=logging.WARNING):
+            HttpClientFactory.prepare_request(invalid_req)
+        self.assertEqual(list(invalid_req.headers.keys()), ["User-Agent"])
+        self.assertEqual(invalid_req.headers["User-Agent"], ["valid/1.0"])
 
     @patch("cloud_idaas.core.http.default_http_client.urllib3.PoolManager")
     def test_send_get_request(self, mock_pool_manager):

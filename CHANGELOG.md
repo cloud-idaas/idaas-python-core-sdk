@@ -1,6 +1,26 @@
 # Changelog
 
-## Unreleased (0.0.9b0)
+## 0.0.10b0
+
+- Honor the original `Retry-After` deadline across failed provider creation for the same non-default scope.
+- Account for the remaining token cooldown when scheduling throttled STS retries within the existing budgets.
+
+- Space out refresh attempts when a successful response expires earlier than the current credential. Release all waiting callers even when validation or commit fails.
+- For throttled STS requests without valid credentials, a delayed wake-up consumes future backoff time but preserves the scheduled retry within the 3500 ms soft budget and existing deadlines.
+- Preserve validated service codes and request IDs, including `X-IDaaS-Request-Id`. A POP 200 response with `code=401` and no token payload now raises a 401 `ClientException`.
+- **Migration** — Replace checks for fallback strings such as `"400"` with `status_code` or the HTTP exception type. Use `classify_error`, `is_throttling_error` and `is_retryable_error` for retry decisions across wrapped errors.
+- Allow up to three retries for transient or throttled default-scope warmup. Account for backoff and network time at startup. Avoid automatic retries in custom HTTP clients.
+- Keep usable tokens after ordinary renewal failures, including HTTP 401/403. Only `LENIENT` can fall back after a failed synchronous refresh at the stale threshold. Neither mode returns expired tokens.
+- Limit HUMAN authorization failures to the affected application or scope. Recover rotated credentials from the same login before requiring authentication again.
+- Enable bounded throttling retries for participating Akless STS providers on first fetch or after expiry. The 3500 ms budget only limits the start of new retries.
+
+- Ignore malformed JSON types in User-Agent settings without relaxing TLS or timeout validation.
+- Restore HTTP client imports on Python versions that evaluate type annotations eagerly.
+
+- Standardize User-Agent with the initiating SDK first, independent package versions, runtime and OS details, and a 512-byte header budget.
+- Sanitize diagnostic labels and fall back safely for invalid overrides; keep shared Core token requests isolated from downstream components.
+
+## 0.0.9b0
 
 - Back off failed credential refreshes using a monotonic clock and eligible Retry-After hints.
 - Keep explicit authorization failures and invalid sources from restoring old credentials. Isolate refreshes when the machine authentication method or its active source changes.

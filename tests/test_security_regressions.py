@@ -447,7 +447,7 @@ def test_signing_sources_do_not_propagate_opaque_exception_payloads():
 
     original.status_code = 503
     original.code = "ServiceUnavailable"
-    original.request_id = "req/7"
+    original.request_id = "req_7"
     original.message = "refresh unavailable; token=fixture"
     provider = StaticClientSecretAssertionProvider(source)
     provider.client_id = "client"
@@ -458,20 +458,20 @@ def test_signing_sources_do_not_propagate_opaque_exception_payloads():
     assert (failed.value.status_code, failed.value.error_code, failed.value.request_id) == (
         503,
         "ServiceUnavailable",
-        "req/7",
+        "req_7",
     )
     assert failed.value.cause is None and failed.value.__context__ is None
 
 
 def test_cached_source_retains_sanitized_credential_reason_and_request_id():
-    original = CredentialException("VaultBusy", "retry later; token=fixture", request_id="req/8")
+    original = CredentialException("VaultBusy", "retry later; token=fixture", request_id="req_8")
     source = Mock(side_effect=CacheException("RefreshFailed", "vault refresh failed", cause=original))
     with pytest.raises(CacheException) as error:
         StaticPrivateKeyAssertionProvider(source)
     assert error.value.error_code == "RefreshFailed"
     cause = error.value.cause
     assert isinstance(cause, CredentialException) and cause is not original
-    assert (cause.error_code, cause.request_id) == ("VaultBusy", "req/8")
+    assert (cause.error_code, cause.request_id) == ("VaultBusy", "req_8")
     assert cause.error_message == "retry later; token=<redacted>"
     assert cause.__context__ is None and cause.cause is None
 

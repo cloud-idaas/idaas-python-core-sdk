@@ -259,17 +259,10 @@ class ValidatorUtil:
                 raise ConfigException(ErrorCode.CONNECT_TIMEOUT_NOT_VALID, "Connect Timeout not valid.")
             if type(http_configuration.read_timeout) is not int or not 2000 <= http_configuration.read_timeout <= 60000:
                 raise ConfigException(ErrorCode.READ_TIMEOUT_NOT_VALID, "Read Timeout not valid.")
-            if (
-                type(http_configuration.unsafe_ignore_ssl_cert) is not bool
-                or type(http_configuration.user_agent_hostname_enabled) is not bool
-            ):
-                raise ConfigException("InvalidHttpConfiguration", "TLS and hostname switches must be boolean")
+            if type(http_configuration.unsafe_ignore_ssl_cert) is not bool:
+                raise ConfigException("InvalidHttpConfiguration", "TLS switch must be boolean")
             from cloud_idaas.core.config.user_agent_config import UserAgentConfig
 
-            for field in http_configuration._USER_AGENT_FIELDS:
-                value = getattr(http_configuration, field)
-                if field not in ("user_agent_hostname_enabled", "user_agent_components") and value is not None:
-                    UserAgentConfig.validate_header(value)
             UserAgentConfig.get_user_agent_message(http_configuration)
 
     @staticmethod

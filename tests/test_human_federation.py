@@ -6,10 +6,11 @@ import socket
 import threading
 import time
 import traceback
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 from urllib3.connection import HTTPConnection
@@ -184,11 +185,11 @@ def test_host_prompt_failure_preserves_description_and_redacts_prompt_material(s
         ("STRICT", 60, ServerException("server_error", "fixture", status_code=503), False),
         ("LENIENT", -1, ServerException("server_error", "fixture", status_code=503), False),
         ("LENIENT", 60, ClientException("access_denied", "fixture", status_code=403), False),
-        ("LENIENT", 60, ClientException("ConnectTimeOut", "fixture", status_code=403), False),
+        ("LENIENT", 60, ClientException("ConnectTimeOut", "fixture", status_code=403), True),
         ("LENIENT", 60, ClientException("invalid_grant", "fixture", status_code=403), False),
         ("LENIENT", -1, ClientException("invalid_grant", "fixture", status_code=429), False),
         ("LENIENT", 60, ClientException("ProxyError", "CONNECT rejected"), False),
-        ("LENIENT", 60, ClientException("ProxyConnectError", "fixture", status_code=403), False),
+        ("LENIENT", 60, ClientException("ProxyConnectError", "fixture", status_code=403), True),
         *[
             (mode, ttl, ClientException(code, "fixture"), deliver)
             for code in (
@@ -248,11 +249,11 @@ def test_restart_fallback_keeps_upstream_cooldown_through_expiry(session, monkey
         current.get_cached_result_supplier()._clock = lambda: datetime.fromtimestamp(stored.expires_at, timezone.utc)
         with pytest.raises(CacheException) as expired:
             current.get_credential()
-        assert expired.value._cooling_down.until == 220
+        assert expired.value._cooling_down.until == 160
         with IDaaSMachineCredentialProvider(**_target_arguments(current)) as target:
             with pytest.raises(CacheException) as downstream:
                 target.get_bearer_token()
-            assert downstream.value._cooling_down.until == 220
+            assert downstream.value._cooling_down.until == 160
             assert target.get_cached_result_supplier()._refresh_coordinator._failure_count == 0
     refresh.assert_called_once()
     authorize.assert_not_called()
@@ -284,7 +285,7 @@ def test_restart_fallback_expiring_before_publication_keeps_retry_after(session,
             return allowed
 
         monkeypatch.setattr(current, "_can_use_disk_fallback", expire_after_fallback_check)
-        for now in (100.0, 106.0, 219.0):
+        for now in (100.0, 106.0, 159.0):
             clock[0] = now
             with pytest.raises(CacheException) as caught:
                 current.get_credential()
@@ -292,7 +293,7 @@ def test_restart_fallback_expiring_before_publication_keeps_retry_after(session,
             assert error.error_code == "ExpiredCredential"
             assert error.cached_credential_expired
             assert (error.status_code, error.request_id) == (503, "fixture-id")
-            assert error._cooling_down.until == 220
+            assert error._cooling_down.until == 160
     refresh.assert_called_once()
     authorize.assert_not_called()
 
@@ -349,7 +350,7 @@ def test_prefetch_reauthorization_failure_discards_rejected_session_and_keeps_co
             current.get_bearer_token()
         for error in (failed.value, cooled.value):
             assert error.status_code == 503
-            assert error._cooling_down.until == 220
+            assert error._cooling_down.until == 160
     refresh.assert_called_once()
     authorize.assert_called_once()
 
@@ -704,6 +705,8 @@ def test_public_factory_uses_human_as_assertion_with_independent_machine_scope(s
     for request in requests:
         assert request.form_body["client_id"] == ["machine-client"]
         assert request.form_body["client_assertion"] == ["synthetic-human"]
+        assert request.form_body["grant_type"] == ["client_credentials"]
+        assert request.form_body["client_assertion_type"][0].endswith(":id-token-bearer")
         assert request.form_body["application_federated_credential_name"] == ["human-federation"]
     source = Factory._human_federate_credential_oidc_token_provider
     Factory.reset()
@@ -790,25 +793,27 @@ def test_target_lifetime_starts_with_target_request(session, monkeypatch, exchan
 
 
 @pytest.mark.parametrize(
-    "human_source, status, code, discard",
+    "human_source, status, code",
     [
-        (True, 400, "invalid_scope", True),
-        (True, 400, "invalid_client_assertion", True),
-        (True, 400, "invalid_application_federated_credential_name", True),
-        (True, 400, "operation_denied_by_license", True),
-        (True, 400, "invalid_client_assertion_type", True),
-        (True, 404, "application_federated_credential_not_found", True),
-        (True, 404, "scope_not_found", True),
-        (True, 404, "unknown_error", False),
-        (True, 429, "invalid_application_federated_credential_name", False),
-        (True, 401, "invalid_client", True),
-        (True, 403, "access_denied", True),
-        (True, 429, "temporarily_unavailable", False),
-        (True, 503, "server_error", False),
-        (False, 403, "access_denied", True),
+        (True, 400, "invalid_scope"),
+        (True, 400, "invalid_client_assertion"),
+        (True, 400, "invalid_application_federated_credential_name"),
+        (True, 400, "operation_denied_by_license"),
+        (True, 400, "invalid_client_assertion_type"),
+        (True, 404, "application_federated_credential_not_found"),
+        (False, 404, "scope_not_found"),
+        (True, 403, "primary_instance_in_transition"),
+        (True, 403, "backup_instance_not_accessible"),
+        (True, 404, "unknown_error"),
+        (True, 429, "invalid_application_federated_credential_name"),
+        (True, 401, "invalid_client"),
+        (True, 403, "access_denied"),
+        (True, 429, "temporarily_unavailable"),
+        (True, 503, "server_error"),
+        (False, 403, "access_denied"),
     ],
 )
-def test_target_refresh_distinguishes_denials_from_transient_failures(session, human_source, status, code, discard):
+def test_target_refresh_preserves_unexpired_machine_token_on_http_failures(session, human_source, status, code):
     transport = Mock()
     transport.send.return_value = _target_response()
     HttpClientFactory.set_http_client(transport)
@@ -818,22 +823,23 @@ def test_target_refresh_distinguishes_denials_from_transient_failures(session, h
         with IDaaSMachineCredentialProvider(**_target_arguments(source)) as target:
             assert target.get_bearer_token() == "target"
             cache = target.get_cached_result_supplier()
+            expires = cache._cached_value.expires_at
             now = cache._cached_value.stale_time
             cache._clock = lambda: now
             transport.send.return_value = HttpResponse(status, json.dumps({"error": code}))
-            if discard:
+            assert target.get_bearer_token() == "target"
+            assert cache._cached_value is not None
+            cache._clock = lambda: expires
+            with patch.object(time, "time", return_value=expires.timestamp()):
                 with pytest.raises(CacheException) as caught:
                     target.get_bearer_token()
-                assert caught.value.cause.status_code == status
-                assert cache._cached_value is None
-            else:
-                assert target.get_bearer_token() == "target"
+            assert caught.value.cause.status_code == status
 
 
 @pytest.mark.parametrize(
     "status,code", [(403, "access_denied"), (400, "invalid_application_federated_credential_name")]
 )
-def test_target_prefetch_denial_invalidates_old_value_until_successful_refresh(session, status, code, monkeypatch):
+def test_target_prefetch_denial_preserves_unexpired_value_and_recovers(session, status, code, monkeypatch):
     from cloud_idaas.core.cache import cached_result_supplier
 
     clock = [100.0]
@@ -851,13 +857,12 @@ def test_target_prefetch_denial_invalidates_old_value_until_successful_refresh(s
         cache._prefetch_strategy.prefetch = queued.append
         assert target.get_bearer_token() == "target"
         transport.send.return_value = HttpResponse(status, json.dumps({"error": code}))
-        with pytest.raises(CacheException):
-            queued.pop()()
+        queued.pop()()
         attempts = transport.send.call_count
-        transport.send.return_value = HttpResponse(503, '{"error":"server_error"}')
-        with pytest.raises(CacheException):
-            target.get_bearer_token()
-        assert transport.send.call_count == attempts + 1
+        assert target.get_bearer_token() == "target"
+        assert transport.send.call_count == attempts
+        stale = cache._cached_value.stale_time
+        cache._clock = lambda: stale
         transport.send.return_value = _target_response("recovered")
         clock[0] += 30
         assert target.get_bearer_token() == "recovered"
@@ -1356,3 +1361,315 @@ def test_relogin_recovers_missed_write_only_over_original_snapshot(session, monk
         assert saved.refresh_token == expected
         assert restarted.get_credential().refresh_token == expected
     authorize.assert_called_once()
+
+
+@pytest.mark.parametrize("status,code", [(403, "application_disabled"), (404, "scope_not_found")])
+def test_human_target_rejection_is_isolated(session, status, code):
+    _, authorize, _, _, clock = session
+    transport = Mock()
+    transport.send.side_effect = [_target_response(t) for t in ("AX", "AY", "BX")]
+    HttpClientFactory.set_http_client(transport)
+    with provider() as source:
+
+        def target(app, scope):
+            return IDaaSMachineCredentialProvider(**dict(_target_arguments(source), client_id=app, scope=scope))
+
+        with target("A", "X") as ax, target("A", "Y") as ay, target("B", "X") as bx:
+            assert [p.get_bearer_token() for p in (ax, ay, bx)] == ["AX", "AY", "BX"]
+            cache = ax.get_cached_result_supplier()
+            cache._clock = lambda now=cache._cached_value.stale_time: now
+            transport.send.side_effect = None
+            transport.send.return_value = HttpResponse(status, json.dumps({"error": code}))
+            for _ in range(2):
+                with pytest.raises(CacheException) as err:
+                    ax.get_bearer_token()
+                assert err.value.cause.error_code == code
+            assert transport.send.call_count == 4
+            if status == 403:
+                with pytest.raises(CacheException):
+                    ay.get_bearer_token()
+            else:
+                assert ay.get_bearer_token() == "AY"
+            assert bx.get_bearer_token() == "BX"
+            assert source.get_bearer_token() == "synthetic-human"
+            authorize.assert_called_once()
+            clock[0] += 2
+            transport.send.return_value = _target_response("AX-new")
+            assert ax.get_bearer_token() == "AX-new"
+
+
+@requires_disk_cache
+@pytest.mark.parametrize("rotated", [True, False])
+def test_human_rotation_before_retiring_linked_targets(session, rotated):
+    _, authorize, _, refresh, _ = session
+    transport = Mock()
+    transport.send.return_value = _target_response()
+    HttpClientFactory.set_http_client(transport)
+    with provider() as source, IDaaSMachineCredentialProvider(**_target_arguments(source)) as target:
+        assert target.get_bearer_token() == "target"
+        cache = source.get_cached_result_supplier()
+        cache._clock = lambda now=cache._cached_value.stale_time: now
+        refresh.side_effect = ClientException("invalid_grant", "rejected", status_code=400)
+        if rotated:
+            replacement = credential(ttl=3700, refresh="rotated")
+            replacement.access_token = "rotated-human"
+            assert source._session.write(replacement, source._session_id)
+            assert source.get_bearer_token() == "rotated-human"
+            assert target.get_bearer_token() == "target"
+            authorize.assert_called_once()
+        else:
+            authorize.side_effect = ServerException("service_unavailable", "fixture", status_code=503)
+            with pytest.raises(CacheException):
+                source.get_bearer_token()
+            with pytest.raises(CacheException):
+                target.get_bearer_token()
+            assert authorize.call_count == 2
+        transport.send.assert_called_once()
+        refresh.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ClientException("primary_instance_in_transition", "switch", status_code=403),
+        ClientException("backup_instance_not_accessible", "switch", status_code=403),
+        ClientException("Throttling.Api", "busy", status_code=400),
+        ServerException("ReadTimeOut", "timeout"),
+        ClientException("access_denied", "ambiguous", status_code=403),
+    ],
+)
+def test_human_transient_or_ambiguous_failures_keep_both_layers(session, error):
+    _, authorize, _, refresh, _ = session
+    transport = Mock()
+    transport.send.return_value = _target_response()
+    HttpClientFactory.set_http_client(transport)
+    with provider() as source, IDaaSMachineCredentialProvider(**_target_arguments(source)) as target:
+        assert target.get_bearer_token() == "target"
+        for current in (source, target):
+            cache = current.get_cached_result_supplier()
+            cache._clock = lambda now=cache._cached_value.stale_time: now
+        refresh.side_effect = error
+        transport.send.side_effect = error
+        for _ in range(2):
+            assert source.get_bearer_token() == "synthetic-human"
+            assert target.get_bearer_token() == "target"
+        authorize.assert_called_once()
+        refresh.assert_called_once()
+        assert transport.send.call_count == 2
+
+
+@pytest.mark.parametrize("disk", [False, pytest.param(True, marks=requires_disk_cache)])
+def test_shared_login_revocation_blocks_peer_and_linked_target(session, monkeypatch, disk):
+    _, authorize, _, refresh, _ = session
+    transport = Mock()
+    transport.send.return_value = _target_response()
+    HttpClientFactory.set_http_client(transport)
+    with provider() as first, provider() as peer, IDaaSMachineCredentialProvider(**_target_arguments(peer)) as target:
+        snapshot = (credential(), uuid.uuid4().hex)
+        if disk:
+            assert first._session.write(*snapshot)
+        else:
+            monkeypatch.setattr(HumanSessionCache, "read", lambda self: snapshot)
+        assert first.get_bearer_token() == peer.get_bearer_token() == "synthetic-human"
+        assert target.get_bearer_token() == "target"
+        cache = first.get_cached_result_supplier()
+        cache._clock = lambda now=cache._cached_value.stale_time: now
+        refresh.side_effect = ClientException("invalid_grant", "rejected", status_code=400)
+        authorize.side_effect = ServerException("service_unavailable", "fixture", status_code=503)
+        with pytest.raises(CacheException):
+            first.get_bearer_token()
+        if disk:
+            assert peer._session.read() is None
+        with pytest.raises(CacheException):
+            peer.get_bearer_token()
+        with pytest.raises(CacheException):
+            target.get_bearer_token()
+        with provider() as reopened, pytest.raises(CacheException):
+            reopened.get_bearer_token()
+        refresh.assert_called_once()
+        transport.send.assert_called_once()
+
+
+@pytest.mark.parametrize("status,code", [(403, "application_disabled"), (404, "scope_not_found")])
+def test_shared_target_denial_isolated_from_provider_close(session, monkeypatch, status, code):
+    snapshot = (credential(), uuid.uuid4().hex)
+    monkeypatch.setattr(HumanSessionCache, "read", lambda self: snapshot)
+    transport = Mock()
+    transport.send.return_value = _target_response()
+    HttpClientFactory.set_http_client(transport)
+    with provider() as first, provider() as peer:
+        left = IDaaSMachineCredentialProvider(**_target_arguments(first))
+        with left as a, IDaaSMachineCredentialProvider(**_target_arguments(peer)) as b:
+            assert a.get_bearer_token() == b.get_bearer_token() == "target"
+            with provider() as other:
+                assert other.get_bearer_token() == "synthetic-human"
+            assert b.get_bearer_token() == "target"
+            assert transport.send.call_count == 2
+            cache = a.get_cached_result_supplier()
+            cache._clock = lambda now=cache._cached_value.stale_time: now
+            transport.send.return_value = HttpResponse(status, json.dumps({"error": code}))
+            with pytest.raises(CacheException):
+                a.get_bearer_token()
+            first.close()
+            assert peer.get_bearer_token() == "synthetic-human"
+            with pytest.raises(CacheException):
+                b.get_bearer_token()
+
+
+@pytest.mark.parametrize("mode", ["STRICT", "LENIENT"])
+@pytest.mark.parametrize("ttl", [60, -1])
+def test_persisted_session_first_refresh_cools_down_before_redelivery(session, monkeypatch, mode, ttl):
+    _, authorize, _, refresh, _ = session
+    snapshot = (credential(ttl=ttl), uuid.uuid4().hex)
+    monkeypatch.setattr(HumanSessionCache, "read", lambda self: snapshot)
+    refresh.side_effect = ClientException("primary_instance_in_transition", "fixture", status_code=403)
+    with provider(failure_mode=mode) as reader:
+        for _ in range(2):
+            if mode == "LENIENT" and ttl > 0:
+                assert reader.get_bearer_token() == "synthetic-human"
+            else:
+                with pytest.raises(CacheException) as caught:
+                    reader.get_bearer_token()
+                assert caught.value.cause.error_code == "primary_instance_in_transition"
+                assert caught.value.cached_credential_expired == (ttl < 0)
+        assert (reader.get_cached_result_supplier()._cached_value is not None) == (ttl > 0)
+    refresh.assert_called_once()
+    authorize.assert_not_called()
+
+
+def test_strict_persisted_session_cooldown_does_not_consume_factory_warmup_attempts(session, monkeypatch):
+    _, authorize, _, refresh, _ = session
+    snapshot = (credential(ttl=60), uuid.uuid4().hex)
+    monkeypatch.setattr(HumanSessionCache, "read", lambda self: snapshot)
+    transient = ClientException("primary_instance_in_transition", "fixture", status_code=403)
+    refresh.side_effect = [transient, transient, credential()]
+    transport = Mock()
+    transport.send.return_value = _target_response()
+    HttpClientFactory.set_http_client(transport)
+    settings = config()
+    settings.failure_mode = "STRICT"
+    sleeps = []
+    Factory.init_with_config(settings, sleeper=sleeps.append, random_source=lambda: 0.0)
+    assert sleeps == [0.25, 0.5]
+    assert refresh.call_count == 3
+    assert Factory.get_idaas_credential_provider().get_bearer_token() == "target"
+    transport.send.assert_called_once()
+    authorize.assert_not_called()
+
+
+@pytest.mark.parametrize("from_disk", [True, False])
+@requires_disk_cache
+def test_shorter_rotation_preserves_longer_assertion_and_latest_refresh(session, monkeypatch, from_disk):
+    _, authorize, _, refresh, _ = session
+    now = [1_900_000_000.0]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    prior = credential(ttl=600 if from_disk else 3600, refresh="R1")
+    prior.access_token = "longer-assertion"
+    with provider() as source:
+        assert source._session.write(prior)
+        cache = source.get_cached_result_supplier()
+        cache._clock = lambda: datetime.fromtimestamp(now[0], timezone.utc)
+        if not from_disk:
+            assert source.get_bearer_token() == "longer-assertion"
+            now[0] += 3000
+        short = credential(ttl=60, refresh="R2")
+        short.access_token = "shorter-assertion"
+        refresh.return_value = short
+        delivered = source.get_credential()
+        persisted, login = source._session.read()
+        assert login == source._session_id
+        for value in (delivered, persisted, cache._cached_value.value, source._last_token):
+            assert value.access_token == "longer-assertion"
+            assert value.expires_at == prior.expires_at
+            assert value.refresh_token == "R2"
+        for _ in range(5):
+            assert source.get_credential().refresh_token == "R2"
+        refresh.assert_called_once_with("human-client", "R1", source.token_endpoint)
+    with provider() as restarted:
+        restarted.get_cached_result_supplier()._clock = lambda: datetime.fromtimestamp(now[0], timezone.utc)
+        refresh.side_effect = ClientException("primary_instance_in_transition", "fixture", status_code=403)
+        assert restarted.get_bearer_token() == "longer-assertion"
+        refresh.assert_called_with("human-client", "R2", restarted.token_endpoint)
+    authorize.assert_not_called()
+
+
+@requires_disk_cache
+def test_same_login_rotation_recovery_retains_longer_assertion(session):
+    _, authorize, _, refresh, _ = session
+    with provider() as source:
+        prior = credential(ttl=600, refresh="R1")
+        prior.access_token = "longer-assertion"
+        session_id = uuid.uuid4().hex
+        assert source._session.write(prior, session_id)
+
+        def rotate(*_):
+            short = credential(ttl=60, refresh="R2")
+            short.expires_in = 60
+            assert source._session.write(short, session_id)
+            raise ClientException("invalid_grant", "rotated", status_code=400)
+
+        refresh.side_effect = rotate
+        delivered = source.get_credential()
+        assert (delivered.access_token, delivered.expires_at, delivered.refresh_token) == (
+            "longer-assertion",
+            prior.expires_at,
+            "R2",
+        )
+        assert source._session.read() == (delivered, session_id)
+    refresh.assert_called_once()
+    authorize.assert_not_called()
+
+
+@requires_disk_cache
+@pytest.mark.parametrize("revoked", [False, True])
+def test_same_login_expired_rotation_preserves_only_eligible_assertion(session, monkeypatch, revoked):
+    _, authorize, _, refresh, clock = session
+    now = [1_900_000_000.0]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    with provider(failure_mode="STRICT") as source:
+        prior = credential(refresh="R1")
+        prior.access_token = "A"
+        login = uuid.uuid4().hex
+        assert source._session.write(prior, login)
+        cache = source.get_cached_result_supplier()
+        cache._clock = lambda: datetime.fromtimestamp(now[0], timezone.utc)
+        cache._random_source = lambda: 0.0
+        assert source.get_bearer_token() == "A"
+        original = cache._cached_value
+        now[0] += 3000
+
+        def rotate(_, secret, endpoint):
+            if secret == "R1":
+                expired = credential(ttl=-1, refresh="R2")
+                expired.access_token = "B"
+                assert source._session.write(expired, login)
+                if revoked:
+                    source._login.revoked.set()
+                raise ClientException("invalid_grant", "rotated", status_code=400)
+            if secret == "R2":
+                short = credential(ttl=60, refresh="R3")
+                short.expires_in = 60
+                short.access_token = "C"
+                return short
+            assert secret == "R3"
+            return credential(refresh="R4")
+
+        refresh.side_effect = rotate
+        delivered = source.get_credential()
+        persisted, session_id = source._session.read()
+        assert session_id == login
+        for value in (delivered, persisted, cache._cached_value.value, source._last_token):
+            assert value.access_token == ("C" if revoked else "A")
+            assert value.refresh_token == "R3"
+            assert value.expires_at == (now[0] + 60 if revoked else prior.expires_at)
+        assert [call.args[1] for call in refresh.call_args_list] == ["R1", "R2"]
+        if not revoked:
+            assert cache._cached_value.stale_time == original.stale_time
+            assert cache._cached_value.prefetch_time == original.prefetch_time
+            for _ in range(5):
+                assert source.get_credential().refresh_token == "R3"
+            assert refresh.call_count == 2
+            clock[0] += 1
+            assert source.get_credential().refresh_token == "R4"
+            refresh.assert_called_with("human-client", "R3", source.token_endpoint)
+    authorize.assert_not_called()

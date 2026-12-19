@@ -4,6 +4,7 @@ IDaaS Python SDK - Exceptions
 This module contains all exception classes used in the SDK.
 """
 
+import math
 from typing import Optional, Union
 
 from cloud_idaas.core.constants import ErrorCode
@@ -40,6 +41,8 @@ class _CodeMessageException(IDaaSException):
         error_code: Optional[_ExceptionCode] = None,
         error_message: Optional[str] = None,
         cause: Optional[Exception] = None,
+        *,
+        http_status: Optional[int] = None,
     ):
         # Handle single string argument case (treated as error_message)
         if error_code is not None and error_message is None and cause is None:
@@ -48,7 +51,13 @@ class _CodeMessageException(IDaaSException):
 
         self._error_code = error_code
         self._error_message = error_message
-        message = f"{error_code}: {error_message}" if error_code and error_message else error_message
+        if isinstance(http_status, int) and 300 <= http_status <= 599:
+            # Keep sanitized wire prose accessible only via the explicit error_message field.
+            from cloud_idaas.core._safe_exception import _normalize_bounded_code
+
+            message: Optional[str] = f"{_normalize_bounded_code(error_code) or int(http_status)}: HTTP request failed"
+        else:
+            message = f"{error_code}: {error_message}" if error_code and error_message else error_message
         super().__init__(message, cause)
 
     @property
@@ -68,6 +77,32 @@ class _CodeMessageException(IDaaSException):
         self._error_message = value
 
 
+def _normalize_retry_after(value: object) -> Optional[float]:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0:
+        return float(value)
+    return None
+
+
+def _hint_retry_after(hint: object) -> Optional[float]:
+    if hint is None:
+        return None
+    delay = getattr(hint, "delay_seconds", None)
+    if isinstance(delay, (int, float)) and not isinstance(delay, bool) and math.isfinite(delay):
+        return max(0.0, float(delay))
+    not_before = getattr(hint, "not_before", None)
+    received_at = getattr(hint, "received_at", None)
+    if (
+        isinstance(not_before, (int, float))
+        and not isinstance(not_before, bool)
+        and isinstance(received_at, (int, float))
+        and not isinstance(received_at, bool)
+        and math.isfinite(not_before)
+        and math.isfinite(received_at)
+    ):
+        return max(0.0, float(not_before - received_at))
+    return None
+
+
 class ClientException(_CodeMessageException):
     """
     Exception thrown when a client-side error occurs.
@@ -79,10 +114,13 @@ class ClientException(_CodeMessageException):
         error_message: Optional[str] = None,
         request_id: Optional[str] = None,
         status_code: Optional[int] = None,
+        *,
+        retry_after: Optional[float] = None,
     ):
-        super().__init__(error_code, error_message)
+        super().__init__(error_code, error_message, http_status=status_code)
         self._request_id = request_id
         self.status_code = status_code
+        self._retry_after = _normalize_retry_after(retry_after)
 
     @property
     def request_id(self) -> Optional[str]:
@@ -91,6 +129,15 @@ class ClientException(_CodeMessageException):
     @request_id.setter
     def request_id(self, value: str):
         self._request_id = value
+
+    @property
+    def retry_after(self) -> Optional[float]:
+        from_hint = _hint_retry_after(getattr(self, "_retry_hint", None))
+        return from_hint if from_hint is not None else self._retry_after
+
+    @retry_after.setter
+    def retry_after(self, value: Optional[float]) -> None:
+        self._retry_after = _normalize_retry_after(value)
 
 
 class ServerException(_CodeMessageException):
@@ -104,10 +151,13 @@ class ServerException(_CodeMessageException):
         error_message: Optional[str] = None,
         request_id: Optional[str] = None,
         status_code: Optional[int] = None,
+        *,
+        retry_after: Optional[float] = None,
     ):
-        super().__init__(error_code, error_message)
+        super().__init__(error_code, error_message, http_status=status_code)
         self._request_id = request_id
         self.status_code = status_code
+        self._retry_after = _normalize_retry_after(retry_after)
 
     @property
     def request_id(self) -> Optional[str]:
@@ -116,6 +166,15 @@ class ServerException(_CodeMessageException):
     @request_id.setter
     def request_id(self, value: str):
         self._request_id = value
+
+    @property
+    def retry_after(self) -> Optional[float]:
+        from_hint = _hint_retry_after(getattr(self, "_retry_hint", None))
+        return from_hint if from_hint is not None else self._retry_after
+
+    @retry_after.setter
+    def retry_after(self, value: Optional[float]) -> None:
+        self._retry_after = _normalize_retry_after(value)
 
 
 class ConfigException(ClientException):
@@ -225,3 +284,31 @@ class IDaaSUnexpectedException(Exception):
         self.error_code = error_code
         self.error_message = message
         self.cause = cause
+
+
+from cloud_idaas.core.error_classifier import (  # noqa: E402
+    ErrorClassification,
+    ErrorKind,
+    classify_error,
+    is_retryable_error,
+    is_throttling_error,
+)
+
+__all__ = [
+    "CacheException",
+    "ClientException",
+    "ConcurrentOperationException",
+    "ConfigException",
+    "CredentialException",
+    "EncodingException",
+    "ErrorClassification",
+    "ErrorKind",
+    "HttpException",
+    "IDaaSException",
+    "IDaaSUnexpectedException",
+    "ServerException",
+    "_DeviceAuthorizationInteractionRequired",
+    "classify_error",
+    "is_retryable_error",
+    "is_throttling_error",
+]

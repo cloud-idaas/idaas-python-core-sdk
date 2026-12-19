@@ -2,7 +2,11 @@
 IDaaS Python SDK - HTTP Configuration
 """
 
-from typing import Optional
+import logging
+from collections.abc import Hashable
+from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
 
 
 class HttpConfiguration:
@@ -132,12 +136,25 @@ class HttpConfiguration:
                 self._read_timeout,
                 self._unsafe_ignore_ssl_cert,
                 self._proxy_fields(),
-                self._ua_fields(),
+                self._hashable_ua_fields(),
             )
         )
 
     def _ua_fields(self):
         return tuple(getattr(self, field) for field in self._USER_AGENT_FIELDS)
+
+    @staticmethod
+    def _hashable_value(value: Any) -> Hashable:
+        if isinstance(value, Hashable):
+            return value
+        if isinstance(value, (list, tuple)):
+            return tuple(HttpConfiguration._hashable_value(item) for item in value)
+        if isinstance(value, dict):
+            return tuple(sorted((str(k), HttpConfiguration._hashable_value(v)) for k, v in value.items()))
+        return repr(value)
+
+    def _hashable_ua_fields(self) -> tuple[Hashable, ...]:
+        return tuple(self._hashable_value(value) for value in self._ua_fields())
 
     def _proxy_fields(self):
         return (
@@ -157,6 +174,54 @@ class HttpConfiguration:
         "user_agent_deployment_environment",
         "user_agent_components",
     )
+
+    _USER_AGENT_STRING_FIELDS = (
+        "user_agent",
+        "user_agent_extra",
+        "user_agent_hostname",
+        "user_agent_application_name",
+        "user_agent_application_version",
+        "user_agent_deployment_environment",
+    )
+
+    @staticmethod
+    def _normalize_ua_components(value: Any) -> tuple[tuple[str, str], ...]:
+        if value is None:
+            return ()
+        if not isinstance(value, (list, tuple)):
+            logger.warning("Ignoring invalid User-Agent configuration type")
+            return ()
+        normalized: list[tuple[str, str]] = []
+        for item in value:
+            if (
+                isinstance(item, (list, tuple))
+                and len(item) == 2
+                and isinstance(item[0], str)
+                and isinstance(item[1], str)
+            ):
+                normalized.append((item[0], item[1]))
+            else:
+                logger.warning("Ignoring invalid User-Agent configuration type")
+        return tuple(normalized)
+
+    @classmethod
+    def _normalize_ua_dict_field(cls, field: str, value: Any) -> Any:
+        if field == "user_agent_hostname_enabled":
+            if value is None:
+                return True
+            if type(value) is bool:
+                return value
+            logger.warning("Ignoring invalid User-Agent configuration type")
+            # Never enable hostname collection on a malformed opt-out.
+            return False
+        if field in cls._USER_AGENT_STRING_FIELDS:
+            if value is None or isinstance(value, str):
+                return value
+            logger.warning("Ignoring invalid User-Agent configuration type")
+            return None
+        if field == "user_agent_components":
+            return cls._normalize_ua_components(value)
+        return value
 
     @staticmethod
     def copy(source: Optional["HttpConfiguration"]) -> Optional["HttpConfiguration"]:
@@ -181,7 +246,11 @@ class HttpConfiguration:
         http_configuration._allow_proxy_environment_fallback = source._allow_proxy_environment_fallback
         for field in source._USER_AGENT_FIELDS:
             value = getattr(source, field)
-            setattr(http_configuration, field, tuple(value) if field == "user_agent_components" else value)
+            setattr(
+                http_configuration,
+                field,
+                tuple(value) if field == "user_agent_components" and isinstance(value, (list, tuple)) else value,
+            )
         return http_configuration
 
     @classmethod
@@ -223,5 +292,5 @@ class HttpConfiguration:
             )
             for field in cls._USER_AGENT_FIELDS:
                 if field in normalized_data:
-                    setattr(http_config, field, normalized_data[field])
+                    setattr(http_config, field, cls._normalize_ua_dict_field(field, normalized_data[field]))
         return http_config

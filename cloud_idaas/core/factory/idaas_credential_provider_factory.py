@@ -3,7 +3,10 @@ IDaaS Python SDK - IDaaS Credential Provider Factory
 """
 
 import logging
+import math
+import random
 import threading
+import time
 from collections.abc import Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
@@ -11,13 +14,16 @@ from contextvars import ContextVar
 from functools import partial, wraps
 from typing import Callable, Optional, TypeVar, Union, cast
 
+from cloud_idaas.core._safe_exception import _REQUEST_ID, _normalize_bounded_code, wrap_safe_exception
 from cloud_idaas.core.config import HttpConfiguration, IDaaSClientConfig
 from cloud_idaas.core.constants import (
     AuthenticationIdentityEnum,
     ErrorCode,
 )
-from cloud_idaas.core.exceptions import ConfigException
+from cloud_idaas.core.error_classifier import classify_error, extract_retry_after_seconds
+from cloud_idaas.core.exceptions import CacheException, ConfigException
 from cloud_idaas.core.http._deadline_request import cancel_requests_on
+from cloud_idaas.core.http._retry_hint import CoolingDown, attach_cooldown
 from cloud_idaas.core.http.default_http_client import HttpClientFactory
 from cloud_idaas.core.implementation.authentication.oidc.human_federated_oidc_token_provider import (
     HumanFederatedOidcTokenProvider,
@@ -30,6 +36,9 @@ logger = logging.getLogger(__name__)
 _Method = TypeVar("_Method", bound=Callable[..., object])
 _Provider = TypeVar("_Provider", IDaaSCredentialProvider, IDaaSTokenExchangeCredentialProvider)
 _ProviderResult = Union[IDaaSCredentialProvider, IDaaSTokenExchangeCredentialProvider]
+_WARMUP_RETRY_BASES: tuple[float, ...] = (0.5, 1.0, 2.0)
+_WARMUP_MAX_RETRY_AFTER_SECONDS = 5.0
+_BUILTIN_SLEEP = time.sleep
 
 
 def _synchronized(method: _Method) -> _Method:
@@ -69,11 +78,25 @@ class IDaaSCredentialProviderFactory:
     _credential_providers: dict[str, IDaaSCredentialProvider] = {}
     _token_exchange_providers: dict[str, IDaaSTokenExchangeCredentialProvider] = {}
     _provider_creations: dict[tuple[bool, str], tuple[Future[_ProviderResult], int]] = {}
+    _scope_limits: dict[str, tuple[float, CacheException]] = {}
     _generation: object = object()
+    _warmup_sleeper: Optional[Callable[[float], None]] = None
+    _warmup_random: Optional[Callable[[], float]] = None
+
+    @classmethod
+    def is_initialized(cls) -> bool:
+        """Return True when the factory has completed warmup and is ready."""
+        with cls._lock:
+            return cls._initialized
 
     @classmethod
     def init(
-        cls, config_path: Optional[str] = None, *, user_code_handler: Optional[Callable[[str, str], None]] = None
+        cls,
+        config_path: Optional[str] = None,
+        *,
+        user_code_handler: Optional[Callable[[str, str], None]] = None,
+        sleeper: Optional[Callable[[float], None]] = None,
+        random_source: Optional[Callable[[], float]] = None,
     ) -> None:
         """Load a configuration file and warm the default scope."""
 
@@ -85,18 +108,28 @@ class IDaaSCredentialProviderFactory:
                     ErrorCode.IDAAS_CREDENTIAL_PROVIDER_FACTORY_NOT_INIT, "Failed to load IDaaS configuration"
                 ) from error
 
-        cls._initialize(load, user_code_handler)
+        cls._initialize(load, user_code_handler, sleeper=sleeper, random_source=random_source)
 
     @classmethod
     def init_with_config(
-        cls, authentication_config: IDaaSClientConfig, *, user_code_handler: Optional[Callable[[str, str], None]] = None
+        cls,
+        authentication_config: IDaaSClientConfig,
+        *,
+        user_code_handler: Optional[Callable[[str, str], None]] = None,
+        sleeper: Optional[Callable[[float], None]] = None,
+        random_source: Optional[Callable[[], float]] = None,
     ) -> None:
         """Publish the configuration and provider together after successful warmup."""
-        cls._initialize(lambda: authentication_config, user_code_handler)
+        cls._initialize(lambda: authentication_config, user_code_handler, sleeper=sleeper, random_source=random_source)
 
     @classmethod
     def _initialize(
-        cls, load: Callable[[], IDaaSClientConfig], user_code_handler: Optional[Callable[[str, str], None]]
+        cls,
+        load: Callable[[], IDaaSClientConfig],
+        user_code_handler: Optional[Callable[[str, str], None]],
+        *,
+        sleeper: Optional[Callable[[float], None]] = None,
+        random_source: Optional[Callable[[], float]] = None,
     ) -> None:
         with cls._lock:
             if cls._initialized:
@@ -117,7 +150,7 @@ class IDaaSCredentialProviderFactory:
             return
         binding = cls._identity_context.set(attempt)
         try:
-            cls._warmup(attempt, load(), user_code_handler)
+            cls._warmup(attempt, load(), user_code_handler, sleeper=sleeper, random_source=random_source)
         except BaseException as error:
             with cls._lock:
                 if cls._initialization is attempt:
@@ -129,11 +162,85 @@ class IDaaSCredentialProviderFactory:
             cls._identity_context.reset(binding)
 
     @classmethod
+    def _sample_warmup_random(cls, random_source: Optional[Callable[[], float]] = None) -> float:
+        fn = random_source or cls._warmup_random
+        raw = fn() if fn is not None else random.random()
+        if type(raw) not in (int, float) or not math.isfinite(raw) or raw < 0.0:
+            return 0.0
+        return 1.0 if raw > 1.0 else float(raw)
+
+    @classmethod
+    def _sleep_warmup(
+        cls, attempt: _Initialization, delay: float, sleeper: Optional[Callable[[float], None]] = None
+    ) -> None:
+        fn = sleeper or cls._warmup_sleeper
+        if fn is not None:
+            fn(delay)
+            return
+        if time.sleep is not _BUILTIN_SLEEP:
+            time.sleep(delay)
+            return
+        attempt.cancelled.wait(delay)
+
+    @classmethod
+    def _warm_default_provider(
+        cls,
+        attempt: _Initialization,
+        scope: str,
+        candidate: IDaaSClientConfig,
+        source: Optional[HumanFederatedOidcTokenProvider],
+        user_code_handler: Optional[Callable[[str, str], None]],
+        *,
+        sleeper: Optional[Callable[[float], None]] = None,
+        random_source: Optional[Callable[[], float]] = None,
+    ) -> tuple[IDaaSCredentialProvider, Optional[HumanFederatedOidcTokenProvider]]:
+        for retry_index in range(len(_WARMUP_RETRY_BASES) + 1):
+            try:
+                with cancel_requests_on(attempt.cancelled) if source is not None else nullcontext():
+                    provider = cls._create_credential_provider(scope, candidate, source)
+                return provider, source
+            except Exception as exc:
+                if attempt.cancelled.is_set() or cls._initialization is not attempt:
+                    raise
+                error = classify_error(exc)
+                if retry_index >= len(_WARMUP_RETRY_BASES) or not error.is_retryable:
+                    raise
+                retry_after = extract_retry_after_seconds(exc)
+                if retry_after is not None and retry_after > _WARMUP_MAX_RETRY_AFTER_SECONDS:
+                    raise
+                base = _WARMUP_RETRY_BASES[retry_index]
+                delay = 0.5 * base + 0.5 * base * cls._sample_warmup_random(random_source)
+                if retry_after is not None and retry_after > delay:
+                    delay = retry_after
+                if source is not None and source._needs_warmup_retry():
+                    cls._close_provider(source)
+                    source = cls._init_human_source(candidate, user_code_handler)
+                    with cls._lock:
+                        cls._check_attempt(attempt)
+                        attempt.source = source
+                request_id = error.request_id or ""
+                logger.warning(
+                    "Credential warmup failed attempt=%d maxAttempts=%d errorCode=%s requestId=%s nextBackoffMs=%d",
+                    retry_index + 1,
+                    len(_WARMUP_RETRY_BASES) + 1,
+                    _normalize_bounded_code(error.error_code) or "-",
+                    request_id if _REQUEST_ID.fullmatch(request_id) else "-",
+                    round(delay * 1000),
+                )
+                cls._sleep_warmup(attempt, delay, sleeper)
+                with cls._lock:
+                    cls._check_attempt(attempt)
+        raise AssertionError("Unreachable warmup retry loop exit")
+
+    @classmethod
     def _warmup(
         cls,
         attempt: _Initialization,
         config: IDaaSClientConfig,
         user_code_handler: Optional[Callable[[str, str], None]],
+        *,
+        sleeper: Optional[Callable[[float], None]] = None,
+        random_source: Optional[Callable[[], float]] = None,
     ) -> None:
         if not isinstance(config, IDaaSClientConfig):
             raise ConfigException("InvalidConfiguration", "Expected IDaaSClientConfig")
@@ -154,8 +261,15 @@ class IDaaSCredentialProviderFactory:
                     cls._check_attempt(attempt)
                     attempt.config = candidate
                     attempt.source = source
-                with cancel_requests_on(attempt.cancelled) if source is not None else nullcontext():
-                    provider = cls._create_credential_provider(scope, candidate, source)
+                provider, source = cls._warm_default_provider(
+                    attempt,
+                    scope,
+                    candidate,
+                    source,
+                    user_code_handler,
+                    sleeper=sleeper,
+                    random_source=random_source,
+                )
             with cls._lock:
                 cls._check_attempt(attempt)
                 previous = cls._idaas_client_config
@@ -255,6 +369,37 @@ class IDaaSCredentialProviderFactory:
         return cls._get_or_create(scope, cls._token_exchange_providers, cls._create_token_exchange_credential_provider)
 
     @classmethod
+    def _check_scope_limit(cls, key: tuple[bool, str]) -> None:
+        exchange, scope = key
+        if exchange:
+            return
+        limit = cls._scope_limits.get(scope)
+        if limit is None:
+            return
+        until, snapshot = limit
+        if time.monotonic() >= until:
+            del cls._scope_limits[scope]
+            return
+        # Never raise the stored snapshot: tracebacks and caller mutations must stay local.
+        failure = wrap_safe_exception(snapshot, CacheException, "Credential scope is cooling down")
+        attach_cooldown(failure, CoolingDown(until, until))
+        raise failure
+
+    @classmethod
+    def _remember_scope_limit(cls, key: tuple[bool, str], generation: object, error: BaseException) -> None:
+        exchange, scope = key
+        if exchange or generation is not cls._generation or type(error) is not CacheException:
+            return
+        cooling = getattr(error, "_cooling_down", None)
+        now = time.monotonic()
+        if type(cooling) is not CoolingDown or cooling.server_until <= now:
+            return
+        # Discard the provider, its credentials and its local backoff on failed creation.
+        snapshot = wrap_safe_exception(error, CacheException, "Credential scope is cooling down")
+        cls._scope_limits = {key: value for key, value in cls._scope_limits.items() if value[0] > now}
+        cls._scope_limits[scope] = (cooling.server_until, snapshot)
+
+    @classmethod
     def _get_or_create(
         cls,
         scope: Optional[str],
@@ -274,6 +419,7 @@ class IDaaSCredentialProviderFactory:
             if scope in providers:
                 return providers[scope]
             key = (providers is cls._token_exchange_providers, scope)
+            cls._check_scope_limit(key)
             pending = cls._provider_creations.get(key)
             if pending is not None and pending[1] == threading.get_ident():
                 raise ConfigException("RecursiveCredentialCreation", "Credential source re-entered its own scope")
@@ -305,6 +451,7 @@ class IDaaSCredentialProviderFactory:
             with cls._lock:
                 if not future.done():
                     future.set_exception(error)
+                    cls._remember_scope_limit(key, generation, error)
             raise
         finally:
             cls._identity_context.reset(binding)
@@ -454,6 +601,7 @@ class IDaaSCredentialProviderFactory:
                 if not future.done():
                     future.set_exception(ConfigException("CredentialProviderClosed", "Factory was reset"))
             cls._provider_creations.clear()
+            cls._scope_limits.clear()
             providers = [
                 *cls._credential_providers.values(),
                 *cls._token_exchange_providers.values(),

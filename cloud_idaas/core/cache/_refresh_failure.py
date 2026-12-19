@@ -1,7 +1,8 @@
 """Immutable diagnostics for refresh results shared by several callers."""
 
+import math
 from concurrent.futures import CancelledError
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional, TypeVar
 
@@ -33,31 +34,6 @@ _FAILURE_TYPES = (
     CacheException,
     HttpException,
 )
-_OAUTH_DENIAL_CODES = frozenset(
-    {
-        "access_denied",
-        "insufficient_scope",
-        "invalid_client",
-        "invalid_application_federated_credential_name",
-        "invalid_client_assertion",
-        "invalid_client_assertion_type",
-        "invalid_client_credential",
-        "invalid_federated_credential_provider",
-        "invalid_grant",
-        "invalid_scope",
-        "invalid_target",
-        "invalid_token",
-        "operation_denied_by_license",
-        "unauthorized_client",
-    }
-)
-_OAUTH_NOT_FOUND_CODES = frozenset({"application_federated_credential_not_found", "scope_not_found"})
-_PAM_ROLE_DENIALS = frozenset(
-    {
-        (400, "cloud_account_role_not_enabled"),
-        (404, "cloud_account_role_not_found"),
-    }
-)
 T = TypeVar("T")
 
 
@@ -74,7 +50,7 @@ def refresh_configuration_error(message: str) -> ValueError:
 class RefreshFailure:
     kind: type
     code: object
-    message: Optional[str]
+    message: Optional[str] = field(repr=False)
     status: Optional[int]
     request_id: Optional[str]
     hint: Optional[RetryHint]
@@ -88,6 +64,7 @@ class RefreshFailure:
     from_credential_source: bool = False
     source_delivery_blocked: bool = False
     response_body_read_failed: bool = False
+    direct_retry_after: Optional[float] = None
 
     @classmethod
     def from_error(cls, error: Exception) -> "RefreshFailure":
@@ -104,6 +81,15 @@ class RefreshFailure:
     def _capture(cls, safe: Exception, depth: int = 0, *, rejected_cached_value: bool = False) -> "RefreshFailure":
         cause = getattr(safe, "cause", None)
         kind = next((kind for kind in _FAILURE_TYPES if isinstance(safe, kind)), CredentialException)
+        raw_retry = getattr(safe, "_retry_after", None)
+        direct_retry_after = (
+            float(raw_retry)
+            if isinstance(raw_retry, (int, float))
+            and not isinstance(raw_retry, bool)
+            and math.isfinite(raw_retry)
+            and raw_retry >= 0
+            else None
+        )
         return cls(
             kind,
             getattr(safe, "error_code", None),
@@ -119,34 +105,22 @@ class RefreshFailure:
             from_credential_source=getattr(safe, "_credential_source_failure", False) is True,
             source_delivery_blocked=getattr(safe, "_credential_source_delivery_blocked", False) is True,
             response_body_read_failed=getattr(safe, "_response_body_read_failed", False) is True,
+            direct_retry_after=direct_retry_after,
         )
-
-    @property
-    def is_denial(self) -> bool:
-        if self.status in (401, 403):
-            return True
-        if self.kind is ClientException and isinstance(self.code, str):
-            if (self.status, self.code) in _PAM_ROLE_DENIALS:
-                return True
-            if self.status in (None, 400) and self.code in _OAUTH_DENIAL_CODES:
-                return True
-            if self.status in (None, 404) and self.code in _OAUTH_NOT_FOUND_CODES:
-                return True
-        return self.cause is not None and self.cause.is_denial
 
     @property
     def requires_interaction(self) -> bool:
-        return self.kind is _DeviceAuthorizationInteractionRequired
-
-    @property
-    def invalidates_cached_value(self) -> bool:
-        return self.rejected_cached_value or (
-            not self.from_credential_source and (self.requires_interaction or self.is_denial)
+        return self.kind is _DeviceAuthorizationInteractionRequired or (
+            self.cause is not None and self.cause.requires_interaction
         )
 
     @property
+    def invalidates_cached_value(self) -> bool:
+        return self.rejected_cached_value or (not self.from_credential_source and self.requires_interaction)
+
+    @property
     def blocks_delivery(self) -> bool:
-        return self.rejected_cached_value or self.requires_interaction or self.is_denial or self.source_delivery_blocked
+        return self.rejected_cached_value or self.requires_interaction or self.source_delivery_blocked
 
     @property
     def use_backoff(self) -> bool:
@@ -157,16 +131,11 @@ class RefreshFailure:
             ConcurrentOperationException,
         ):
             return False
-        if (
-            self.skip_backoff
-            or self.is_denial
-            or self.code
-            in (
-                "CredentialProviderClosed",
-                ErrorCode.UNSUPPORTED_AUTHENTICATION_METHOD.value,
-                ErrorCode.TLS_ERROR.value,
-                ErrorCode.TLS_ERROR,
-            )
+        if self.skip_backoff or self.code in (
+            "CredentialProviderClosed",
+            ErrorCode.UNSUPPORTED_AUTHENTICATION_METHOD.value,
+            ErrorCode.TLS_ERROR.value,
+            ErrorCode.TLS_ERROR,
         ):
             return False
         return self.cause is None or self.cause.use_backoff
@@ -176,6 +145,12 @@ class RefreshFailure:
         if self.hint is not None:
             return self.hint
         return self.cause.retry_hint if self.cause is not None else None
+
+    @property
+    def raw_retry_after(self) -> Optional[float]:
+        if self.direct_retry_after is not None:
+            return self.direct_retry_after
+        return self.cause.raw_retry_after if self.cause is not None else None
 
     def to_error(self):
         cause = self.cause.to_error() if self.cause else None
@@ -200,6 +175,8 @@ class RefreshFailure:
     def _attach_diagnostics(self, error: Exception) -> None:
         if self.hint is not None:
             vars(error)["_retry_hint"] = self.hint
+        if self.direct_retry_after is not None:
+            vars(error)["_retry_after"] = self.direct_retry_after
         if self.cooling is not None:
             attach_cooldown(error, self.cooling)
         if self.skip_backoff or self.kind is CancelledError:

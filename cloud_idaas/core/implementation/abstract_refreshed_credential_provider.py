@@ -35,6 +35,7 @@ class AbstractRefreshedCredentialProvider(Generic[T]):
         *,
         share_refresh: bool = False,
         shared_refresh_wait: Optional[timedelta] = None,
+        cold_start_throttling_retry: bool = False,
     ):
         """
         Initialize the abstract refreshed credential provider.
@@ -44,6 +45,7 @@ class AbstractRefreshedCredentialProvider(Generic[T]):
             stale_value_behavior: Behavior when cached value is stale.
             share_refresh: Share the result of an in-flight refresh with concurrent callers.
             shared_refresh_wait: Optional wait budget for joining a shared refresh.
+            cold_start_throttling_retry: Enable bounded singleflight retry on cold-start throttling.
         """
         self._async_credential_update_enabled = async_credential_update_enabled
         self._stale_value_behavior = stale_value_behavior
@@ -63,6 +65,7 @@ class AbstractRefreshedCredentialProvider(Generic[T]):
             clock=clock,
             share_refresh=share_refresh,
             shared_refresh_wait=shared_refresh_wait,
+            cold_start_throttling_retry=cold_start_throttling_retry,
         )
 
     def is_async_credential_update_enabled(self) -> bool:

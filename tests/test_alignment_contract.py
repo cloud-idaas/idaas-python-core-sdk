@@ -192,8 +192,6 @@ def test_missing_or_invalid_scope_fails_before_authentication(transport, scope):
         ("read_timeout", None),
         ("connect_timeout", True),
         ("unsafe_ignore_ssl_cert", "false"),
-        ("user_agent_hostname_enabled", None),
-        ("user_agent_application_name", "bad\r\nHeader: injected"),
     ],
 )
 def test_object_http_validation_precedes_authentication(transport, field, value):
@@ -202,6 +200,20 @@ def test_object_http_validation_precedes_authentication(transport, field, value)
     with pytest.raises(ConfigException):
         Factory.init_with_config(config)
     assert not transport.requests
+
+
+def test_malformed_user_agent_metadata_sanitizes_without_blocking_authentication(transport):
+    config = configuration()
+    config.http_configuration.user_agent_application_name = "bad\r\nHeader: injected"
+    config.http_configuration.user_agent = "invalid\r\noverride"
+    config.http_configuration.user_agent_hostname_enabled = "false"
+    Factory.init_with_config(config)
+    assert len(transport.requests) == 1
+    ua = transport.requests[0].headers["User-Agent"][0]
+    assert ua.startswith("idaas-python-core-sdk/")
+    assert "hostname/" not in ua
+    assert "app/badHeader-injected" in ua
+    assert "\r" not in ua and "\n" not in ua
 
 
 @pytest.mark.parametrize(
@@ -289,7 +301,7 @@ def test_plugin_transport_diagnostics_preserve_public_error_class(monkeypatch):
 @pytest.mark.parametrize("status,category", [(403, ClientException), (503, ServerException)])
 @pytest.mark.parametrize("chain", ["sdk", "python"])
 def test_plugin_wrapped_http_failure_has_an_independent_sanitized_cause(monkeypatch, status, category, chain):
-    original = category("Denied", "scope unavailable; access_token=example-secret", "req/42", status)
+    original = category("Denied", "scope unavailable; access_token=example-secret", "reqpre_42", status)
     nested = CredentialException("SourceFailed", "source error", cause=original)
     outer = CredentialException("PluginFailed", "plugin failed", cause=nested if chain == "sdk" else None)
     if chain == "python":
@@ -307,7 +319,7 @@ def test_plugin_wrapped_http_failure_has_an_independent_sanitized_cause(monkeypa
     assert caught.value.__context__ is None and caught.value.__cause__ is None
     cause = caught.value.cause
     assert isinstance(cause, category) and cause is not original
-    assert (cause.status_code, cause.error_code, cause.request_id) == (status, "Denied", "req/42")
+    assert (cause.status_code, cause.error_code, cause.request_id) == (status, "Denied", "reqpre_42")
     assert cause.error_message == "scope unavailable; access_token=<redacted>"
     assert cause.cause is None and cause.__traceback__ is None
 
@@ -508,7 +520,10 @@ def test_ec2_factory_submits_rsa2048_with_the_configured_binding(transport, monk
 
     session, proof, token = [call.args[0] for call in send.call_args_list]
     assert (session.method, session.url) == (HttpMethod.PUT, "http://169.254.169.254/latest/api/token")
-    assert (proof.method, proof.url) == (HttpMethod.GET, "http://169.254.169.254/latest/dynamic/instance-identity/rsa2048")
+    assert (proof.method, proof.url) == (
+        HttpMethod.GET,
+        "http://169.254.169.254/latest/dynamic/instance-identity/rsa2048",
+    )
     assert proof.headers["X-aws-ec2-metadata-token"] == ["test-imds-session"]
     assert (token.method, token.url) == (HttpMethod.POST, config.token_endpoint)
     assert token.form_body == {
@@ -632,10 +647,16 @@ def test_user_agent_sources_components_overrides_and_failure(monkeypatch):
     assert value.count("idaas-python-pam-client-sdk/1.0.0") == 1
     assert "idaas-python-pam-client-sdk/2.0.0" in value and "hostname/worker" in value
     assert "app/app app-version/2 deployment/prod" in value
+    primary_value = UserAgentConfig.get_user_agent_message(
+        config, primary_component=("idaas-python-pam-client-sdk", "1.0.0")
+    )
+    assert primary_value.startswith("idaas-python-pam-client-sdk/1.0.0 idaas-python-core-sdk/")
     config.user_agent_hostname_enabled = False
     assert "hostname/" not in UserAgentConfig.get_user_agent_message(config)
     config.user_agent = "custom/1"
     assert UserAgentConfig.get_user_agent_message(config) == "custom/1"
+    config.user_agent = "invalid\r\noverride"
+    assert UserAgentConfig.get_user_agent_message(config).startswith("idaas-python-core-sdk/")
     monkeypatch.setattr("socket.gethostname", Mock(side_effect=OSError()))
     monkeypatch.setattr("importlib.metadata.version", Mock(side_effect=RuntimeError()))
     value = UserAgentConfig.get_user_agent_message()
@@ -812,15 +833,18 @@ def test_plugin_can_authenticate_without_unused_oauth_endpoints(transport):
             Factory.get_idaas_token_exchange_credential_provider()
 
 
-def test_http_custom_ua_header_is_preserved_and_invalid_headers_rejected():
+def test_http_custom_ua_header_is_normalized_and_invalid_client_rejected():
     request = Builder().url("https://example.test").headers({"user-agent": ["custom/1"]}).build()
     HttpClientFactory.prepare_request(request)
-    assert request.headers == {"user-agent": ["custom/1"]}
-    request.headers["User-Agent"] = ["other/2"]
-    with pytest.raises(ConfigException):
-        HttpClientFactory.prepare_request(request)
-    with pytest.raises(ConfigException):
-        DefaultHttpClient()._build_headers(request)
+    assert request.headers == {"User-Agent": ["custom/1"]}
+    request = (
+        Builder().url("https://example.test").headers({"user-agent": ["custom/1"], "User-Agent": ["other/2"]}).build()
+    )
+    built = DefaultHttpClient()._build_headers(request)
+    assert built["User-Agent"] == "other/2"
+    assert [k for k in built if k.lower() == "user-agent"] == ["User-Agent"]
+    HttpClientFactory.prepare_request(request)
+    assert request.headers == {"User-Agent": ["other/2"]}
     with pytest.raises(ConfigException):
         HttpClientFactory.set_http_client(object())
 
@@ -930,6 +954,7 @@ def test_external_oidc_forwards_assertion_and_reports_eiam_response(
     send = Mock(return_value=HttpResponse(status, json.dumps(body)))
     monkeypatch.setattr(transport, "send", send)
 
+    monkeypatch.setattr(Factory, "_warmup_sleeper", lambda _: None)
     if code is None:
         Factory.init_with_config(config)
         result = Factory.get_idaas_credential_provider().get_credential()
@@ -942,7 +967,7 @@ def test_external_oidc_forwards_assertion_and_reports_eiam_response(
         assert (error.status_code, error.error_code) == (status, expected_code)
         assert assertion not in str(error)
 
-    send.assert_called_once()
+    assert send.call_count == (4 if status == 503 else 1)
     request = send.call_args.args[0]
     assert request.url == config.token_endpoint
     assert request.form_body == {

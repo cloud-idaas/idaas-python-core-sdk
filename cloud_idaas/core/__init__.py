@@ -57,10 +57,15 @@ from cloud_idaas.core.exceptions import (
     ConfigException,
     CredentialException,
     EncodingException,
+    ErrorClassification,
+    ErrorKind,
     HttpException,
     IDaaSException,
     IDaaSUnexpectedException,
     ServerException,
+    classify_error,
+    is_retryable_error,
+    is_throttling_error,
 )
 
 # Factory
@@ -167,6 +172,11 @@ __all__ = [
     "EncodingException",
     "HttpException",
     "IDaaSUnexpectedException",
+    "ErrorKind",
+    "ErrorClassification",
+    "classify_error",
+    "is_throttling_error",
+    "is_retryable_error",
     # Credential
     "IDaaSCredential",
     "IDaaSTokenResponse",

@@ -59,7 +59,10 @@ def test_retired_identity_releases_cached_value_outside_cache_lock():
         assert lock_is_free == [True]
 
 
-@pytest.mark.parametrize("jitter, delays", [(0.0, (5, 10, 20, 25, 25)), (1.0, (6, 12, 24, 30, 30))])
+@pytest.mark.parametrize(
+    "jitter, delays",
+    [(0.0, (1.0, 2.0, 4.0, 8.0, 10.0, 10.0)), (1.0, (1.2, 2.4, 4.8, 9.6, 12.0, 12.0))],
+)
 def test_failure_cooldown_saturates_and_success_resets(clock, monkeypatch, jitter, delays):
     monkeypatch.setattr(cache_module.random, "random", lambda: jitter)
     fail = True
@@ -73,7 +76,11 @@ def test_failure_cooldown_saturates_and_success_resets(clock, monkeypatch, jitte
         return RefreshResult("ok", expires_at=clock.wall + timedelta(seconds=1))
 
     cache = _cache_with_backoff(issue, clock=lambda: clock.wall)
-    for count, delay in enumerate(delays, start=1):
+    fail = False
+    assert cache.get() == "ok"
+    clock.wall += timedelta(seconds=1)
+    fail = True
+    for count, delay in enumerate(delays, start=2):
         with pytest.raises(CacheException) as first:
             cache.get()
         with pytest.raises(CacheException) as second:
@@ -81,7 +88,7 @@ def test_failure_cooldown_saturates_and_success_resets(clock, monkeypatch, jitte
         assert first.value is not second.value
         assert not hasattr(first.value, "retry_after_seconds")
         assert first.value.cause is not second.value.cause
-        assert first.value._cooling_down.until == clock.mono + delay
+        assert first.value._cooling_down.until == pytest.approx(clock.mono + delay)
         assert calls == count
         clock.mono += delay
     fail = False
@@ -91,7 +98,7 @@ def test_failure_cooldown_saturates_and_success_resets(clock, monkeypatch, jitte
     with pytest.raises(CacheException) as expired:
         cache.get()
     assert expired.value.cached_credential_expired
-    assert expired.value._cooling_down.until == clock.mono + delays[0]
+    assert expired.value._cooling_down.until == pytest.approx(clock.mono + delays[0])
 
 
 @pytest.mark.parametrize("policy", [StaleValueBehavior.STRICT, StaleValueBehavior.LENIENT])
@@ -114,10 +121,13 @@ def test_cooling_does_not_allow_hard_expiry(clock, policy):
     else:
         with pytest.raises(CacheException):
             cache.get()
-    clock.wall += timedelta(seconds=2)
-    with pytest.raises(CacheException, match="ExpiredCredential"):
-        cache.get()
     assert calls == 2
+    clock.wall += timedelta(seconds=2)
+    # Crossing hard expires_at resets residual pre-expiry local cooldown for 1 rescue attempt.
+    for _ in range(2):
+        with pytest.raises(CacheException, match="ExpiredCredential"):
+            cache.get()
+    assert calls == 3
 
 
 @pytest.mark.parametrize(
@@ -153,10 +163,10 @@ def test_refresh_failure_logs_once_at_the_expected_level(clock, caplog, policy, 
             else:
                 assert cache.get() == "old"
 
-    assert calls == (1 if elapsed is None else 2)
+    assert calls == 2
     assert [
         record.levelno for record in caplog.records if getattr(record, "event", None) == "credential_refresh_failed"
-    ] == [expected_level]
+    ] == [expected_level] * (2 if elapsed is None else 1)
 
 
 def test_strict_prefetch_cancellation_preserves_original_error_when_clock_changes(clock):
@@ -222,7 +232,7 @@ def test_one_refresh_at_cooldown_boundary_under_64_concurrent_reads(clock):
     try:
         with pytest.raises(CacheException):
             cache.get()
-        clock.mono += 5
+        clock.mono += 1.0
         with ThreadPoolExecutor(64) as workers:
             candidates = [workers.submit(read) for _ in range(64)]
             assert [candidate.result(5) for candidate in candidates] == ["ready"] * 64
@@ -259,20 +269,20 @@ def test_upstream_cooldown_is_inherited_without_extending_it(clock, wrap_error):
         return RefreshResult("role")
 
     role = _cache_with_backoff(issue_sts)
-    clock.mono = 219
+    clock.mono = 159
     with pytest.raises(CacheException) as error:
         role.get()
-    assert error.value._cooling_down.until == 220
+    assert error.value._cooling_down.until == 160
     assert role._refresh_coordinator._failure_count == 0
     assert calls == ["token"]
-    clock.mono = 220
+    clock.mono = 160
     assert role.get() == "role"
     assert calls == ["token", "token", "sts"]
 
 
 @pytest.mark.parametrize("status, code", [(401, "invalid_token"), (403, "AccessDenied")])
 @pytest.mark.parametrize("seconds", [70, 90], ids=["synchronous-prefetch", "stale"])
-def test_explicit_denial_is_reported_without_reusing_old_credentials(clock, status, code, seconds):
+def test_explicit_denial_preserves_unexpired_credentials_and_enters_cooldown(clock, status, code, seconds):
     calls = 0
 
     def issue():
@@ -287,11 +297,15 @@ def test_explicit_denial_is_reported_without_reusing_old_credentials(clock, stat
     cache = _cache_with_backoff(issue, clock=lambda: clock.wall, stale_value_behavior=StaleValueBehavior.LENIENT)
     assert cache.get() == "old"
     clock.wall += timedelta(seconds=seconds)
-    with pytest.raises(CacheException) as denied:
-        cache.get()
-    assert (denied.value.cause.status_code, denied.value.cause.error_code) == (status, code)
-    assert not hasattr(denied.value, "_cooling_down")
+    assert cache.get() == "old"
+    assert cache.get() == "old"
+    assert calls == 2
+    assert cache._refresh_coordinator._retry_at == clock.mono + 1.0
+    clock.mono += 1.0
+    if seconds < 80:
+        clock.wall += timedelta(seconds=80 - seconds)
     assert cache.get() == "recovered"
+    assert calls == 3
 
 
 def test_non_retryable_tls_prefetch_failure_is_only_attempted_once(clock):
@@ -312,8 +326,8 @@ def test_non_retryable_tls_prefetch_failure_is_only_attempted_once(clock):
     assert calls == 2
 
 
-@pytest.mark.parametrize("header", ["120", "Tue, 01 Jan 2030 00:02:00 GMT"])
-def test_server_deadline_uses_one_independent_jitter_sample_per_cache(clock, monkeypatch, header):
+@pytest.mark.parametrize("header", ["30", "Tue, 01 Jan 2030 00:00:30 GMT"])
+def test_cold_server_deadline_has_no_local_jitter(clock, monkeypatch, header):
     def issue():
         raise attach_retry_hint(
             ServerException("FixtureDown", "Unavailable", status_code=503),
@@ -335,9 +349,7 @@ def test_server_deadline_uses_one_independent_jitter_sample_per_cache(clock, mon
         assert second.value._cooling_down.until == deadline
         clock.wall -= timedelta(days=1)
         cache.close()
-    assert len(deadlines) == 80
-    assert min(deadlines) == 220
-    assert max(deadlines) == 221
+    assert deadlines == {130}
 
 
 def test_close_releases_followers_while_supplier_is_running(clock, monkeypatch):
@@ -422,7 +434,7 @@ def test_custom_transport_preserves_legacy_server_exception_mapping(code, status
     assert (caught.value.error_code, caught.value.status_code, caught.value.request_id) == (code, status, "req_fixture")
 
 
-def test_reader_overlapping_denied_prefetch_keeps_denial_diagnostics(clock, monkeypatch):
+def test_reader_overlapping_denied_prefetch_preserves_valid_value_until_expiry(clock, monkeypatch):
     issue = Mock(
         side_effect=[
             RefreshResult.from_expiration("old", clock.wall, clock.wall + timedelta(seconds=60)),
@@ -453,11 +465,16 @@ def test_reader_overlapping_denied_prefetch_keeps_denial_diagnostics(clock, monk
     try:
         assert cache.get() == "old"
         clock.wall += timedelta(seconds=41)
+        assert cache.get() == "old"
+        assert cache.get() == "old"
+        assert issue.call_count == 2
+        clock.wall += timedelta(seconds=19)
         for _ in range(2):
             with pytest.raises(CacheException) as caught:
                 cache.get()
             error = caught.value
-            assert (error.error_code, error.status_code, error.request_id) == ("invalid_client", 400, "req_denial")
+            assert (error.error_code, error.status_code, error.request_id) == ("ExpiredCredential", 400, "req_denial")
+            assert error.cause.error_code == "invalid_client"
         assert issue.call_count == 3
     finally:
         cache.close()
@@ -465,10 +482,12 @@ def test_reader_overlapping_denied_prefetch_keeps_denial_diagnostics(clock, monk
 
 def test_source_delivery_block_survives_a_transient_error_across_caches(clock):
     expires_at = clock.wall + timedelta(seconds=60)
+    rejected = ClientException("invalid_grant", "fixture", status_code=400)
+    vars(rejected)["_rejected_cached_value"] = True
     source = Mock(
         side_effect=[
             "original-source",
-            ClientException("invalid_client", "fixture", status_code=400),
+            rejected,
             ServerException("503", "fixture", status_code=503),
             "recovered-source",
         ]
@@ -478,7 +497,9 @@ def test_source_delivery_block_survives_a_transient_error_across_caches(clock):
         return RefreshResult.from_expiration(read_credential_source(source_operation), clock.wall, expires_at)
 
     intermediate = _cache_with_backoff(
-        lambda: issue(source), clock=lambda: clock.wall, stale_value_behavior=StaleValueBehavior.LENIENT
+        lambda: RefreshResult.from_expiration(source(), clock.wall, expires_at),
+        clock=lambda: clock.wall,
+        stale_value_behavior=StaleValueBehavior.LENIENT,
     )
     downstream = _cache_with_backoff(
         lambda: issue(intermediate.get), clock=lambda: clock.wall, stale_value_behavior=StaleValueBehavior.LENIENT
@@ -489,6 +510,7 @@ def test_source_delivery_block_survives_a_transient_error_across_caches(clock):
         with pytest.raises(CacheException) as denied:
             intermediate.get()
         assert denied.value.status_code == 400
+        clock.mono += 1.0
         with pytest.raises(CacheException) as unavailable:
             intermediate.get()
         with pytest.raises(CacheException) as inherited:
@@ -496,7 +518,7 @@ def test_source_delivery_block_survives_a_transient_error_across_caches(clock):
         assert unavailable.value.status_code == inherited.value.status_code == 503
         assert unavailable.value._cooling_down == inherited.value._cooling_down
         assert source.call_count == 3
-        clock.mono += 6
+        clock.mono += 2.0
         assert downstream.get() == "recovered-source"
     finally:
         downstream.close()
@@ -619,7 +641,7 @@ def test_error_body_decoder_failure_does_not_replace_status_or_retry_after(clock
         client.close()
 
 
-def test_expired_cache_keeps_denial_diagnostics_after_discarding_old_value(clock):
+def test_expired_cache_keeps_denial_diagnostics_after_hard_expiry(clock):
     calls = 0
 
     def issue():
@@ -638,7 +660,7 @@ def test_expired_cache_keeps_denial_diagnostics_after_discarding_old_value(clock
         error = caught.value
         assert (error.error_code, error.status_code, error.request_id) == ("ExpiredCredential", 401, "fixture-id")
         assert error.cached_credential_expired
-        assert cache._cached_value is None
+    assert calls == 2
 
 
 @pytest.mark.parametrize("status", [403, 429])
@@ -708,3 +730,217 @@ def test_custom_response_body_tls_failure_does_not_start_cooldown(clock):
             assert not hasattr(error, "_cooling_down")
             assert "private TLS diagnostic" not in str(error.cause)
         assert client.send.call_count == 2
+
+
+@pytest.mark.parametrize("mode", [StaleValueBehavior.STRICT, StaleValueBehavior.LENIENT])
+@pytest.mark.parametrize("sts", [False, True])
+def test_earlier_expiry_stale_streak_and_hard_rescue(clock, mode, sts):
+    start = clock.wall
+    calls, published = [], []
+
+    def issue():
+        now = int((clock.wall - start).total_seconds())
+        calls.append(now)
+        if now == 0:
+            result = RefreshResult("old", start + timedelta(seconds=60), expires_at=start + timedelta(seconds=100))
+        elif now < 100:
+            result = RefreshResult("short", expires_at=start + timedelta(seconds=99))
+        else:
+            result = RefreshResult("rescue", expires_at=start + timedelta(seconds=200))
+        result._on_commit = lambda: published.append(result.value)
+        return result
+
+    def read(_):
+        barrier.wait(3)
+        return cache.get()
+
+    with (
+        closing(
+            _cache_with_backoff(
+                issue, clock=lambda: clock.wall, stale_value_behavior=mode, cold_start_throttling_retry=sts
+            )
+        ) as cache,
+        ThreadPoolExecutor(8) as workers,
+    ):
+        assert cache.get() == "old"
+        for second in range(70, 101):
+            clock.wall = start + timedelta(seconds=second)
+            clock.mono = 100 + second
+            barrier = Barrier(8)
+            expected = "old" if second < 100 else "rescue"
+            assert list(workers.map(read, range(8))) == [expected] * 8
+            assert cache.get() == expected
+    assert calls == [0, 70, 71, 73, 77, 85, 95, 100]
+    assert published == ["old", "rescue"]
+
+
+@pytest.mark.parametrize("jitter", [0.0, 1.0])
+def test_earlier_expiry_prefetch_uses_monotonic_interval_and_resets_on_commit(clock, jitter):
+    start = clock.wall
+    long = RefreshResult.from_expiration("old", start, start + timedelta(seconds=300))
+    short = RefreshResult("short", expires_at=start + timedelta(seconds=299))
+    longer = RefreshResult.from_expiration("new", start, start + timedelta(seconds=360))
+    issue = Mock(side_effect=[long, *([short] * 6), longer, short, longer])
+    with closing(_cache_with_backoff(issue, clock=lambda: clock.wall, random_source=lambda: jitter)) as cache:
+        assert cache.get() == "old"
+        clock.wall += timedelta(seconds=201)
+        for count, base in enumerate((1, 2, 4, 8, 10, 10), 2):
+            assert cache.get() == "old"
+            until = clock.mono + base * (1.0 + 0.2 * jitter)
+            clock.mono = until - 0.001
+            assert cache.get() == "old"
+            assert issue.call_count == count
+            clock.mono = until
+        assert cache.get() == "new"
+        clock.wall = start + timedelta(seconds=241)
+        assert cache.get() == "new"
+        assert issue.call_count == 9
+        clock.mono += 1.0 + 0.2 * jitter
+        assert cache.get() == "new"
+        assert issue.call_count == 10
+
+
+@pytest.mark.parametrize("mode", [StaleValueBehavior.STRICT, StaleValueBehavior.LENIENT])
+def test_earlier_prefetch_finishing_at_stale_bypassed_once_then_real_failure(clock, mode):
+    start = clock.wall
+    calls = []
+
+    def issue():
+        calls.append(clock.mono)
+        if len(calls) == 1:
+            return RefreshResult.from_expiration("old", start, start + timedelta(seconds=100))
+        if len(calls) == 2:
+            clock.wall = start + timedelta(seconds=80)
+        if len(calls) in (4, 6):
+            raise ServerException("Unavailable", "fixture", status_code=503)
+        return RefreshResult("short", expires_at=start + timedelta(seconds=95))
+
+    def read_failure():
+        if mode == StaleValueBehavior.STRICT:
+            with pytest.raises(CacheException) as info:
+                cache.get()
+            assert info.value._cooling_down.until == clock.mono + 1
+        else:
+            assert cache.get() == "old"
+
+    with closing(_cache_with_backoff(issue, clock=lambda: clock.wall, stale_value_behavior=mode)) as cache:
+        assert cache.get() == "old"
+        clock.wall += timedelta(seconds=70)
+        assert cache.get() == "old"
+        assert cache.get() == "old"
+        clock.mono += 1.99
+        for _ in range(5):
+            assert cache.get() == "old"
+        assert calls == [100, 100, 100]
+        clock.mono = 102
+        read_failure()
+        read_failure()
+        clock.mono = 103
+        assert cache.get() == "old"
+        assert cache.get() == "old"
+        clock.mono = 104
+        read_failure()
+        assert calls == [100, 100, 100, 102, 103, 104]
+
+
+def test_earlier_success_does_not_bypass_subsequent_server_deadline(clock):
+    start = clock.wall
+    failure = attach_retry_hint(
+        ServerException("Unavailable", "fixture", status_code=503), retry_hint(503, {"Retry-After": "5"})
+    )
+    issue = Mock(
+        side_effect=[
+            RefreshResult.from_expiration("old", start, start + timedelta(seconds=100)),
+            RefreshResult("short", expires_at=start + timedelta(seconds=99)),
+            failure,
+            RefreshResult("rescue", expires_at=start + timedelta(seconds=200)),
+        ]
+    )
+    with closing(
+        _cache_with_backoff(issue, clock=lambda: clock.wall, stale_value_behavior=StaleValueBehavior.STRICT)
+    ) as cache:
+        assert cache.get() == "old"
+        clock.wall += timedelta(seconds=70)
+        assert cache.get() == "old"
+        clock.mono += 1
+        assert cache.get() == "old"
+        for second in (80, 100):
+            clock.wall = start + timedelta(seconds=second)
+            with pytest.raises(CacheException):
+                cache.get()
+            assert issue.call_count == 3
+        clock.mono = 105
+        assert cache.get() == "rescue"
+
+
+@pytest.mark.parametrize("fault", ["clock", "validation", "commit", "cancel"])
+def test_finish_exception_releases_waiters_without_partial_publication(clock, monkeypatch, fault):
+    entered, resume = Event(), Event()
+    joined = Barrier(3)
+    wait = _refresh_coordinator.wait
+    fail_clock = False
+
+    def now():
+        nonlocal fail_clock
+        if fail_clock:
+            fail_clock = False
+            raise ValueError("private-clock")
+        return clock.wall
+
+    def observe_wait(futures, timeout):
+        assert timeout is None
+        joined.wait(3)
+        return wait(futures, 3)
+
+    def fail_commit():
+        if fault == "cancel":
+            raise AsyncCancelledError
+        raise ValueError("private-commit")
+
+    def issue():
+        nonlocal fail_clock
+        entered.set()
+        assert resume.wait(4)
+        fail_clock = fault == "clock"
+        candidate = RefreshResult("rejected")
+        if fault in ("commit", "cancel"):
+            candidate._on_commit = fail_commit
+        return candidate
+
+    monkeypatch.setattr(_refresh_coordinator, "wait", observe_wait)
+    original = RefreshResult.from_expiration("old", clock.wall, clock.wall + timedelta(seconds=100))
+    supplier = Mock(return_value=original)
+    with closing(_cache_with_backoff(supplier, clock=now, stale_value_behavior=StaleValueBehavior.STRICT)) as cache:
+        assert cache.get() == "old"
+        clock.wall += timedelta(seconds=90)
+        supplier.side_effect = issue
+        coordinator = cache._refresh_coordinator
+        validate = coordinator._validate_fetched_deadline
+        if fault == "validation":
+            monkeypatch.setattr(
+                coordinator, "_validate_fetched_deadline", Mock(side_effect=ValueError("private-check"))
+            )
+        with ThreadPoolExecutor(3) as workers:
+            leader = workers.submit(cache.get)
+            try:
+                assert entered.wait(2)
+                flight = coordinator._flight
+                waiters = [workers.submit(cache.get) for _ in range(2)]
+                joined.wait(3)
+            finally:
+                resume.set()
+            with pytest.raises(AsyncCancelledError if fault == "cancel" else CacheException):
+                leader.result(3)
+            for waiter in waiters:
+                with pytest.raises(CacheException) as error:
+                    waiter.result(3)
+                assert "private" not in str(error.value)
+            assert flight.done() and flight.result() is not None
+            assert coordinator._owner is coordinator._flight is None
+            assert cache._cached_value is original
+
+        monkeypatch.setattr(coordinator, "_validate_fetched_deadline", validate)
+        supplier.side_effect = None
+        supplier.return_value = RefreshResult("recovered")
+        clock.mono += 2
+        assert cache.get() == "recovered"

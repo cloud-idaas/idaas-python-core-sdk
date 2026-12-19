@@ -138,7 +138,7 @@ def test_cancelled_custom_body_read_does_not_start_cooldown(status):
 @pytest.mark.parametrize(
     "body_error,code,has_backoff",
     [
-        (ReadTimeoutError(None, "https://fixture.invalid", "private transport detail"), "ReadTimeOut", True),
+        (ReadTimeoutError(None, "https://fixture.invalid", "private transport detail"), "ReadTimeOut", False),
         (SSLCertVerificationError(1, "private transport detail"), "TlsError", False),
     ],
 )
@@ -182,7 +182,9 @@ def test_replacing_authentication_source_ends_previous_cooldown(method, source_f
     replacement = Mock()
     original_read = getattr(original, source_getter) if source_getter else original
     replacement_read = getattr(replacement, source_getter) if source_getter else replacement
-    original_read.side_effect = ServerException("SourceUnavailable", "Source unavailable", status_code=503)
+    original_read.side_effect = ServerException(
+        "SourceUnavailable", "Source unavailable", status_code=503, retry_after=3
+    )
     replacement_read.return_value = "new-assertion"
     with (
         provider() as machine,
@@ -307,16 +309,18 @@ def test_retired_refresh_cannot_read_the_replacement_oidc_source(monkeypatch, ch
         exchange.assert_called_once()
 
 
-def test_empty_oidc_source_after_denial_does_not_restore_old_token(monkeypatch):
+def test_empty_oidc_source_after_denial_preserves_unexpired_lenient_token_and_recovers(monkeypatch):
     source = Mock()
     denial = ClientException("invalid_client", "Denied", status_code=400)
     source.get_oidc_token.side_effect = ["assertion", denial, "", "recovered"]
     monotonic = [100.0]
     monkeypatch.setattr(cached_result_supplier, "_monotonic", lambda: monotonic[0])
+    recovered = token()
+    recovered.access_token = "recovered-token"
     with (
         provider(StaleValueBehavior.LENIENT) as machine,
         patch.object(
-            OAuth2TokenUtil, "get_token_with_oidc_federated_credential", side_effect=[token(), token()]
+            OAuth2TokenUtil, "get_token_with_oidc_federated_credential", side_effect=[token(), recovered]
         ) as exchange,
     ):
         machine.authn_method = TokenAuthnMethod.OIDC
@@ -326,20 +330,21 @@ def test_empty_oidc_source_after_denial_does_not_restore_old_token(monkeypatch):
         cache = machine.get_cached_result_supplier()
         stale = cache._cached_value.stale_time
         cache._clock = lambda: stale
-        with pytest.raises(CacheException, match="invalid_client"):
-            machine.get_credential()
-        with pytest.raises(CacheException, match="EmptyOidcToken"):
-            machine.get_credential()
-        assert exchange.call_count == 1
-        monotonic[0] += 10
         assert machine.get_bearer_token() == "test-token"
+        monotonic[0] += 2.0
+        assert machine.get_bearer_token() == "test-token"
+        assert exchange.call_count == 1
+        monotonic[0] += 3.0
+        assert machine.get_bearer_token() == "recovered-token"
         assert exchange.call_count == 2
 
 
 @pytest.mark.parametrize(
     "status,code", [(400, "invalid_client"), (400, "unauthorized_client"), (404, "scope_not_found")]
 )
-def test_machine_oauth_denial_discards_previous_value_without_cooling(status, code):
+def test_machine_oauth_denial_preserves_unexpired_value_and_cools_down(monkeypatch, status, code):
+    monotonic = [100.0]
+    monkeypatch.setattr(cached_result_supplier, "_monotonic", lambda: monotonic[0])
     valid = HttpResponse(200, '{"access_token":"old","token_type":"Bearer","scope":"api|read","expires_in":600}')
     rejected = HttpResponse(status, json.dumps({"error": code}))
     recovered = HttpResponse(200, '{"access_token":"new","token_type":"Bearer","scope":"api|read","expires_in":1200}')
@@ -351,10 +356,10 @@ def test_machine_oauth_denial_discards_previous_value_without_cooling(status, co
         cache = machine.get_cached_result_supplier()
         now = cache._cached_value.stale_time
         cache._clock = lambda: now
-        with pytest.raises(CacheException) as caught:
-            machine.get_credential()
-        assert caught.value.error_code == code
-        assert caught.value.status_code == status
+        assert machine.get_bearer_token() == "old"
+        assert machine.get_bearer_token() == "old"
+        assert transport.send.call_count == 2
+        monotonic[0] += 2.0
         assert machine.get_bearer_token() == "new"
         assert transport.send.call_count == 3
 
@@ -407,10 +412,7 @@ def test_concurrent_failed_refresh_is_shared(monkeypatch):
         assert upstream.call_count == 1
         upstream.side_effect = None
         upstream.return_value = token()
-        with pytest.raises(CacheException):
-            p.get_credential()
-        assert upstream.call_count == 1
-        clock[0] += 6
+        clock[0] += 0.1
         assert p.get_credential().get_access_token() == "test-token"
         assert upstream.call_count == 2
 
@@ -431,6 +433,7 @@ def test_machine_shared_wait_respects_budget_and_hard_expiration(monkeypatch, po
         entered.set()
         assert release.wait(4)
         replacement = token()
+        replacement.access_token = "new-token"
         replacement.expires_in = 1200
         return replacement
 
@@ -453,7 +456,9 @@ def test_machine_shared_wait_respects_budget_and_hard_expiration(monkeypatch, po
                 assert upstream.call_count == 2
             finally:
                 release.set()
-            assert first.result(timeout=4).get_access_token() == "test-token"
+            assert first.result(timeout=4).get_access_token() == "new-token"
+            assert p.get_bearer_token() == "new-token"
+            assert upstream.call_count == 2
 
 
 def test_close_and_refresh_publication_are_atomic():

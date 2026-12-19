@@ -6,7 +6,8 @@ and related expiration time and prefetch time information.
 """
 
 from datetime import datetime, timedelta, timezone
-from typing import Generic, Optional, TypeVar
+from threading import Event
+from typing import Callable, Generic, Optional, TypeVar
 
 T = TypeVar("T")
 
@@ -41,6 +42,12 @@ class RefreshResult(Generic[T]):
         self._prefetch_time = prefetch_time
         self._expires_at = expires_at
         self._proportional_refresh = False
+        self._retained_rotation = False
+        self._revocation: Optional[Event] = None
+        self._on_commit: Optional[Callable[[], None]] = None
+
+    def _revoked(self) -> bool:
+        return self._revocation is not None and self._revocation.is_set()
 
     @property
     def expires_at(self) -> Optional[datetime]:

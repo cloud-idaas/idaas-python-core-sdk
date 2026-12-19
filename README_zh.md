@@ -8,7 +8,7 @@
 
 IDaaS（身份即服务）M2M 产品的 Python SDK，为开发者提供便捷的机器对机器认证能力。
 
-升级至 0.0.7b0 前，请阅读[迁移与公开契约](docs/migration-0.0.7b0.md)，包括显式 scope、初始化预热、缓存失败策略、交换参数及 User-Agent 配置。维护者参见[发布流程](docs/RELEASING.md)。
+早期版本 0.0.7b0 的配置与调用变化见[迁移与公开契约](docs/migration-0.0.7b0.md)，包括显式 scope、初始化预热、缓存失败策略、交换参数及 User-Agent 配置。维护者参见[发布流程](docs/RELEASING.md)。
 
 ## 功能特性
 
@@ -300,9 +300,40 @@ access_token = provider.get_bearer_token()
 
 访问其他已授权的 scope 时，调用同一工厂的 `get_idaas_credential_provider_by_scope("api.example.com|read:file")`。同一 scope 会复用 Provider。参见[客户端密钥示例](samples/client_secret_authentication.py)。
 
-### 凭据刷新失败
+## 升级到 Core 0.0.10b0
 
-从 Core 0.0.9b0 起，内置凭据提供器遇到符合退避条件的刷新失败时进入冷却期。明确的授权拒绝会停止交付缓存凭据。冷却期内，缓存策略允许时返回仍有效的旧凭据，否则快速报错。达到下一次刷新时间后，由后续访问触发刷新。
+### 错误处理
+
+判断 HTTP 状态请使用 `status_code` 或异常类型。原来兜底的 `error_code="400"` 现在可能是 `Throttling.User` 等服务端错误码。HTTP 4xx 仍对应 `ClientException`，5xx 对应 `ServerException`。POP 返回 HTTP 200、顶层 `code=401` 且没有令牌载荷时，按 401 客户端错误处理。
+
+```python
+from cloud_idaas.core import ClientException, ErrorKind, classify_error
+
+exc = ClientException("Throttling.User", "Rate limit reached", status_code=400)
+info = classify_error(exc)
+assert info.kind == ErrorKind.THROTTLING
+assert info.status_code == 400 and info.is_throttling and info.is_retryable
+```
+
+可将捕获的异常直接传给 `classify_error`。它沿异常链提取 `kind`、`status_code`、`error_code`、`request_id` 和两个布尔标志。`cloud_idaas.core` 也提供 `is_throttling_error(exc)` 和 `is_retryable_error(exc)`。例如，HTTP 500 的 `UnauthorizedOperation` 属于权限拒绝，不可重试。可用 `request_id` 关联排查，包括来自 `X-IDaaS-Request-Id` 的值。不要记录原始响应或令牌。
+
+### 初始化和续期
+
+非默认 Scope 首次获取凭据失败且带有有效的 `Retry-After` 时，工厂会为该 Scope 保留原截止时间。期限内再次请求会在本地快速失败，等待时间不会延长，其他 Scope 不受影响。
+
+Akless STS 请求遇到限流且符合短重试条件时，SDK 在带抖动的退避时间、Token 剩余冷却时间和服务端要求的等待时间中取最大值。剩余预算不足时，SDK 返回失败，不会提前重试。
+
+请为 `init()` 和 `init_with_config()` 的默认 Scope 预热预留最多 4 次尝试的时间。仅限流和瞬态失败触发重试，本地退避依次为 250–500、500–1000、1000–2000 毫秒。有效的 `Retry-After` 可将单次等待延长至 5 秒，超过 5 秒则停止重试。预热最终失败时工厂回滚到未初始化状态并抛出异常。自定义 HTTP 客户端应关闭自动重试。
+
+并发调用共享同一轮刷新。首次获取失败没有本地冷却，仍有效的服务端期限可限制下一次请求。普通续期失败（包括 401/403）保留有效令牌，本轮不做阻塞重试。
+
+- 预取失败后，进入 `stale` 前两种模式均可返回有效令牌。进入 `stale` 后，等待刷新失败或处于冷却时仅默认的 `LENIENT` 可回退。需要此时立即报错可将 `failureMode` 设为 `STRICT`。
+- 续期成功但新凭据更早过期时，两种模式均可继续使用有效且允许交付的原值。连续出现这种结果时，下次刷新间隔依次为 1、2、4、8、10 秒，之后保持 10 秒，另加最多 20% 正抖动。进入 `stale` 时可提前尝试一次。真实失败单独按下述冷却规则处理。
+- 续期失败后的冷却基准依次为 1、2、4、8、10 秒，之后保持 10 秒，另加最多 20% 抖动。冷却期间不发请求。硬过期时仅重置一次本地期限和计数，保留有效的服务端限制（最长 60 秒）。首个符合条件的调用发起共享刷新，失败后从 1 秒起重新冷却。两种模式均不返回过期凭据。
+
+### HUMAN 人员会话
+
+目标应用使用 `client_credentials`，以人员 AccessToken 作为 `client_assertion`。`id-token-bearer` 是历史命名，无需传入 ID Token。主备切换、限流、超时或单独的 HTTP 401/403 不会使登录失效。明确拒绝应用授权或撤销某个 Scope 时，仅停用受影响的令牌，`LENIENT` 也不能回退。人员会话刷新收到 `invalid_grant` 时，Core 先尝试恢复同一次登录已轮换的凭据。仅在登录明确失效且无法恢复时停用全部关联令牌并要求重新认证。
 
 ## 令牌交换
 

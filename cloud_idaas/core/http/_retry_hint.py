@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Optional, TypeVar
 
-_RETRY_STATUSES = frozenset((408, 429, 500, 502, 503, 504))
+_RETRY_STATUSES = frozenset((400, 408, 429, *range(500, 600)))
 _DAY = r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)"
 _LONG_DAY = r"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)"
 _MONTH = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)"
@@ -30,15 +30,22 @@ class RetryHint:
     origin: str
     received_at: float
     not_before: float
+    delay_seconds: Optional[float] = None
 
 
 @dataclass(frozen=True)
 class CoolingDown:
     until: float
+    # Only the server deadline can outlive the originating provider.
+    server_until: float = 0.0
 
 
-def retry_hint(status, headers, origin: str = "http") -> Optional[RetryHint]:
-    if not isinstance(status, int) or status not in _RETRY_STATUSES or not isinstance(headers, Mapping):
+def retry_hint(status, headers, origin: str = "http", *, allow_any_status: bool = False) -> Optional[RetryHint]:
+    if (
+        not isinstance(status, int)
+        or (not allow_any_status and status not in _RETRY_STATUSES)
+        or not isinstance(headers, Mapping)
+    ):
         return None
     wall, received = time.time(), time.monotonic()
     names = [key for key in headers if isinstance(key, str) and key.lower() == "retry-after"]
@@ -63,7 +70,7 @@ def retry_hint(status, headers, origin: str = "http") -> Optional[RetryHint]:
         deadline = received + delay
         if not 0 <= deadline <= _MAX_DEADLINE - 5:
             return None
-        return RetryHint(status, origin, received, math.ceil(deadline * 1000) / 1000)
+        return RetryHint(status, origin, received, math.ceil(deadline * 1000) / 1000, float(delay))
     except (ValueError, OverflowError, OSError):
         return None
 
@@ -99,6 +106,14 @@ def attach_retry_hint(error: _T, hint: Optional[RetryHint]) -> _T:
 
 def copy_retry_metadata(source: object, target: _T) -> _T:
     attach_retry_hint(target, getattr(source, "_retry_hint", None))
+    raw_retry_after = getattr(source, "_retry_after", None)
+    if (
+        isinstance(raw_retry_after, (int, float))
+        and not isinstance(raw_retry_after, bool)
+        and math.isfinite(raw_retry_after)
+        and raw_retry_after >= 0
+    ):
+        vars(target)["_retry_after"] = float(raw_retry_after)
     cooling = getattr(source, "_cooling_down", None)
     if type(cooling) is CoolingDown:
         attach_cooldown(target, cooling)

@@ -6,10 +6,12 @@ prefetching strategy and other features.
 """
 
 import logging
+import math
 import random
 import threading
 import time
-from concurrent.futures import Future, wait
+from asyncio import CancelledError as AsyncCancelledError
+from concurrent.futures import CancelledError, Future, wait
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Generic, Optional, TypeVar
 
@@ -19,13 +21,14 @@ from cloud_idaas.core.cache.prefetch_strategy import PrefetchStrategy
 from cloud_idaas.core.cache.refresh_result import RefreshResult
 from cloud_idaas.core.cache.stale_value_behavior import StaleValueBehavior
 from cloud_idaas.core.cache.strategy.one_caller_blocks_prefetch_strategy import OneCallerBlocksPrefetchStrategy
+from cloud_idaas.core.error_classifier import extract_retry_after_seconds, is_throttling_error
 from cloud_idaas.core.exceptions import (
     CacheException,
     ConcurrentOperationException,
     HttpException,
     _DeviceAuthorizationInteractionRequired,
 )
-from cloud_idaas.core.http._retry_hint import copy_retry_metadata
+from cloud_idaas.core.http._retry_hint import CoolingDown, copy_retry_metadata
 
 T = TypeVar("T")
 _Source = TypeVar("_Source")
@@ -35,6 +38,11 @@ BLOCKING_REFRESH_MAX_WAIT = timedelta(seconds=5)
 
 # Jitter range
 JITTER_RANGE = timedelta(minutes=5)
+
+_COLD_START_THROTTLE_BASES: tuple[float, ...] = (0.3, 0.6, 1.1)
+_COLD_START_MAX_WAIT_SECONDS = 2.0
+_STS_RETRY_WINDOW_SECONDS = 3.5
+_BUILTIN_SLEEP = time.sleep
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +75,9 @@ class CachedResultSupplier(Generic[T]):
         *,
         share_refresh: bool = False,
         shared_refresh_wait: Optional[timedelta] = None,
+        cold_start_throttling_retry: bool = False,
+        sleeper: Optional[Callable[[float], None]] = None,
+        random_source: Optional[Callable[[], float]] = None,
     ):
         """
         Initialize the CachedResultSupplier.
@@ -78,6 +89,9 @@ class CachedResultSupplier(Generic[T]):
             stale_value_behavior: Stale value behavior strategy.
             share_refresh: Join an in-flight refresh, including its failure.
             shared_refresh_wait: Enable sharing and limit how long a caller waits for another refresh.
+            cold_start_throttling_retry: Enable bounded singleflight retry when cold/expired and throttled.
+            sleeper: Optional sleep callback (in seconds) for deterministic retry testing.
+            random_source: Optional unit random generator in [0.0, 1.0) for deterministic jitter testing.
         """
         self._value_supplier = value_supplier
         self._prefetch_strategy = prefetch_strategy
@@ -91,15 +105,90 @@ class CachedResultSupplier(Generic[T]):
         self._state_lock = threading.Lock()
         self._share_refresh = share_refresh or shared_refresh_wait is not None
         self._shared_refresh_wait = shared_refresh_wait
+        self._cold_start_throttling_retry = bool(cold_start_throttling_retry)
+        self._sleeper = sleeper
+        self._random_source = random_source
         self._flight: Optional[Future[None]] = None
         self._flight_owner: Optional[int] = None
         self._prefetch_handled_value: Optional[RefreshResult[T]] = None
         self._closed = threading.Event()
         self._refresh_coordinator: Optional[RefreshCoordinator[T]] = None
 
-    def _enable_failure_backoff(self) -> None:
+    def _enable_failure_backoff(
+        self,
+        *,
+        cold_start_throttling_retry: Optional[bool] = None,
+        sleeper: Optional[Callable[[float], None]] = None,
+        random_source: Optional[Callable[[], float]] = None,
+    ) -> None:
         """Enable cooldown during SDK provider construction, before the first read."""
-        self._refresh_coordinator = RefreshCoordinator(self, lambda: _monotonic(), logger)
+        if cold_start_throttling_retry is not None:
+            self._cold_start_throttling_retry = bool(cold_start_throttling_retry)
+        if sleeper is not None:
+            self._sleeper = sleeper
+        if random_source is not None:
+            self._random_source = random_source
+        if self._refresh_coordinator is None:
+            self._refresh_coordinator = RefreshCoordinator(self, lambda: _monotonic(), logger)
+
+    def _sample_random(self) -> float:
+        raw = self._random_source() if self._random_source is not None else random.random()
+        if type(raw) not in (int, float) or not math.isfinite(raw) or raw < 0.0:
+            return 0.0
+        return 1.0 if raw > 1.0 else float(raw)
+
+    def _sleep_for_retry(self, delay: float) -> None:
+        self._ensure_open()
+        if self._sleeper is not None:
+            self._sleeper(delay)
+        elif time.sleep is not _BUILTIN_SLEEP:
+            time.sleep(delay)
+        else:
+            self._closed.wait(delay)
+        self._ensure_open()
+
+    def _may_reuse_after_failure(self, current: Optional[RefreshResult[T]], now: Optional[datetime] = None) -> bool:
+        if current is None or self._stale_value_behavior == StaleValueBehavior.STRICT:
+            return False
+        if self._stale_value_behavior == StaleValueBehavior.LENIENT and current.expires_at is None:
+            return False
+        return not self._is_expired(current, now)
+
+    def _fetch_value(self) -> RefreshResult[T]:
+        current = self._cached_value
+        has_unexpired_cache = current is not None and not self._is_expired(current)
+        if not self._cold_start_throttling_retry or has_unexpired_cache:
+            return self._value_supplier()
+        retry_deadline = _monotonic() + _STS_RETRY_WINDOW_SECONDS
+        total_slept = 0.0
+        for attempt in range(len(_COLD_START_THROTTLE_BASES) + 1):
+            self._ensure_open()
+            try:
+                return self._value_supplier()
+            except (AsyncCancelledError, CancelledError, CacheDeadlineError):
+                raise
+            except Exception as exc:
+                if attempt >= len(_COLD_START_THROTTLE_BASES) or not is_throttling_error(exc):
+                    raise
+                base = _COLD_START_THROTTLE_BASES[attempt]
+                local_delay = 0.5 * base + 0.5 * base * self._sample_random()
+                started = _monotonic()
+                cooling = getattr(exc, "_cooling_down", None)
+                # The source already combined its local and server deadlines. Never
+                # restart the original Retry-After when replaying a cached failure.
+                minimum = (
+                    cooling.until - started if type(cooling) is CoolingDown else extract_retry_after_seconds(exc) or 0.0
+                )
+                delay = max(local_delay, minimum)
+                if total_slept + delay > _COLD_START_MAX_WAIT_SECONDS or started + delay >= retry_deadline:
+                    raise
+                self._sleep_for_retry(delay)
+                woke = _monotonic()
+                total_slept += max(delay, woke - started)
+                # Oversleep consumes future backoffs, but only the deadline can veto this scheduled retry here.
+                if woke >= retry_deadline or (type(cooling) is CoolingDown and woke < cooling.until):
+                    raise
+        raise AssertionError("Unreachable cold-start throttling retry loop exit")
 
     def _replace_refresh_source(self, update: Callable[[], bool], *, discard_value: bool = False) -> None:
         """Atomically update the provider's source reference and retire its previous refresh."""
@@ -152,6 +241,18 @@ class CachedResultSupplier(Generic[T]):
         if self._closed.is_set():
             raise CacheException("CredentialProviderClosed", "Credential provider is closed")
 
+    def _try_fast_return_during_cooldown(self) -> Optional[RefreshResult[T]]:
+        coordinator = self._refresh_coordinator
+        if coordinator is None or coordinator._flight is not None or not coordinator.is_cooling():
+            return None
+        candidate = self._cached_value
+        if candidate is None or candidate._revoked() or coordinator.delivery_failure is not None:
+            return None
+        if not self._cache_is_stale(candidate) or self._may_reuse_after_failure(candidate):
+            if not self._is_expired(candidate) and not self._closed.is_set() and self._cached_value is candidate:
+                return candidate
+        return None
+
     def get(self) -> T:
         """
         Get cached value.
@@ -164,6 +265,12 @@ class CachedResultSupplier(Generic[T]):
             CacheException: If cache refresh fails in strict mode.
         """
         self._ensure_open()
+        fast_cached = self._try_fast_return_during_cooldown()
+        if fast_cached is not None:
+            self._ensure_open()
+            if not self._is_expired(fast_cached) and not fast_cached._revoked():
+                return fast_cached.value
+
         local_cached_value, failure = self._delivery_state()
 
         # Check if cache has expired
@@ -193,6 +300,8 @@ class CachedResultSupplier(Generic[T]):
         if local_cached_value is None or self._is_expired(local_cached_value):
             raise CacheException("ExpiredCredential", "No valid credential available at delivery")
         self._ensure_open()
+        if local_cached_value._revoked():
+            raise CacheException("AuthorizationChanged", "Credential authorization has changed")
         return local_cached_value.value
 
     def _delivery_state(self) -> tuple[Optional[RefreshResult[T]], Optional[RefreshFailure]]:
@@ -211,6 +320,14 @@ class CachedResultSupplier(Generic[T]):
 
     def _is_expired(self, result: Optional[RefreshResult[T]], now: Optional[datetime] = None) -> bool:
         return result is not None and result.expires_at is not None and self._reached_deadline(result.expires_at, now)
+
+    def _is_earlier_deadline(self, candidate: datetime, reference: datetime) -> bool:
+        candidate_naive = candidate.utcoffset() is None
+        if candidate_naive != (reference.utcoffset() is None):
+            raise CacheDeadlineError(error_message="Credential deadline and cache clock must use compatible timezones")
+        if candidate_naive:
+            return candidate < reference
+        return candidate.astimezone(timezone.utc) < reference.astimezone(timezone.utc)
 
     def _reached_deadline(self, deadline: datetime, now: Optional[datetime] = None) -> bool:
         now = self._clock() if now is None else now
@@ -231,7 +348,7 @@ class CachedResultSupplier(Generic[T]):
         Returns:
             True if expired, otherwise False.
         """
-        if refresh_result is None:
+        if refresh_result is None or refresh_result._revoked():
             return True
         stale_time = refresh_result.stale_time
         return self._is_expired(refresh_result, now) or (
@@ -250,7 +367,8 @@ class CachedResultSupplier(Generic[T]):
         """
         if refresh_result is None or refresh_result is self._prefetch_handled_value:
             return False
-        if self._refresh_coordinator is not None and self._refresh_coordinator.is_cooling():
+        coordinator = self._refresh_coordinator
+        if coordinator is not None and (coordinator.is_cooling() or coordinator.prefetch_deferred()):
             return False
         prefetch_time = refresh_result.prefetch_time
         return prefetch_time is not None and self._reached_deadline(prefetch_time)
@@ -354,7 +472,7 @@ class CachedResultSupplier(Generic[T]):
             fetch_failure = None
             try:
                 self._ensure_open()
-                refreshed_value = self._value_supplier()
+                refreshed_value = self._fetch_value()
                 self._ensure_open()
                 # Apply jitter
                 self._handle_fetched_success(refreshed_value)
@@ -420,11 +538,29 @@ class CachedResultSupplier(Generic[T]):
             prefetch_time = min(prefetch_time, stale_time)
 
         # Update cached value
-        return RefreshResult(refreshed_value.value, stale_time, prefetch_time, expires_at)
+        prepared = RefreshResult(refreshed_value.value, stale_time, prefetch_time, expires_at)
+        prepared._retained_rotation = refreshed_value._retained_rotation
+        prepared._revocation = refreshed_value._revocation
+        prepared._on_commit = refreshed_value._on_commit
+        return prepared
 
     def _publish(self, result: RefreshResult[T]) -> None:
+        now = self._clock()
+        if self._is_expired(result, now):
+            raise CacheException("ExpiredCredential", "Supplier returned an expired credential")
         with self._state_lock:
             self._ensure_open()
+            existing = self._cached_value
+            if (
+                existing is not None
+                and not self._is_expired(existing, now)
+                and existing.expires_at is not None
+                and result.expires_at is not None
+                and self._is_earlier_deadline(result.expires_at, existing.expires_at)
+            ):
+                if existing.prefetch_time is not None and self._reached_deadline(existing.prefetch_time, now):
+                    self._prefetch_handled_value = existing
+                return
             self._cached_value = result
             self._prefetch_handled_value = None
         logger.info("Credential cache refreshed", extra={"event": "credential_refresh_succeeded"})
@@ -444,6 +580,7 @@ class CachedResultSupplier(Generic[T]):
         if (
             self._stale_value_behavior == StaleValueBehavior.STRICT
             or current is None
+            or current._revoked()
             or expired
             or (self._stale_value_behavior == StaleValueBehavior.LENIENT and current.expires_at is None)
         ):
@@ -495,5 +632,5 @@ class CachedResultSupplier(Generic[T]):
         if jitter_seconds <= 0:
             return time
 
-        jitter_amount = abs(random.random() * jitter_seconds)
+        jitter_amount = abs(self._sample_random() * jitter_seconds)
         return time - timedelta(seconds=jitter_amount)

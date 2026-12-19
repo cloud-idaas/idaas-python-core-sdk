@@ -300,9 +300,40 @@ access_token = provider.get_bearer_token()
 
 For another granted scope, use `get_idaas_credential_provider_by_scope("api.example.com|read:file")` on the same factory. Repeated calls reuse the provider for that scope. See the [client secret example](samples/client_secret_authentication.py).
 
-### Credential refresh failures
+## Upgrading to Core 0.0.10b0
 
-In Core 0.0.9b0, eligible refresh failures put built-in credential providers into cooldown. An explicit authorization refusal stops delivery of the cached credential. During the cooldown, the provider returns an unexpired cached credential when the policy allows it or reports an error promptly. The next eligible access can refresh again.
+### Error handling
+
+Use `status_code` or the HTTP exception type for status checks. A service code such as `Throttling.User` can now replace the fallback `error_code="400"`. HTTP 4xx still maps to `ClientException` and 5xx to `ServerException`. A POP HTTP 200 response with top-level `code=401` and no token payload is treated as a 401 client error.
+
+```python
+from cloud_idaas.core import ClientException, ErrorKind, classify_error
+
+exc = ClientException("Throttling.User", "Rate limit reached", status_code=400)
+info = classify_error(exc)
+assert info.kind == ErrorKind.THROTTLING
+assert info.status_code == 400 and info.is_throttling and info.is_retryable
+```
+
+Pass the caught exception directly to `classify_error`. It follows wrapped causes and returns `kind`, `status_code`, `error_code`, `request_id` and both flags. The shortcuts `is_throttling_error(exc)` and `is_retryable_error(exc)` are also available from `cloud_idaas.core`. A 500 `UnauthorizedOperation` is an authorization denial and cannot be retried. Correlate failures using `request_id`, including values from `X-IDaaS-Request-Id`. Keep raw responses and tokens out of logs.
+
+### Startup and renewal
+
+If the first request for a non-default scope fails with a valid `Retry-After`, the factory remembers the original deadline for that scope. Repeating the request before the deadline fails locally without extending the wait. Other scopes remain available.
+
+When a throttled Akless STS request qualifies for a short retry, the SDK waits for the longest of the jittered backoff, the remaining token cooldown and the server delay. If that wait exceeds the available budget, the SDK returns the failure without sending an early retry.
+
+Allow time for up to four default-scope warmup attempts during `init()` or `init_with_config()`. Only throttling and transient failures trigger retries. Local backoffs range from 250–500, 500–1000 and 1000–2000 ms. A valid `Retry-After` may extend an individual wait to 5 seconds. A larger hint ends the retries. If warmup fails, the factory stays uninitialized and raises the failure. Disable automatic retries in any custom HTTP client.
+
+Concurrent callers share a refresh. A failed first fetch has no local cooldown. A valid server delay can still block the next call. Ordinary renewal failures, including HTTP 401/403, preserve usable tokens. The provider makes no blocking retries during renewal.
+
+- Before the stale threshold, both modes can return a valid token after a failed prefetch. From that threshold, only the default `LENIENT` can fall back on failure or during cooldown. Set `failureMode` to `STRICT` to surface the error.
+- A successful refresh that would shorten the credential lifetime keeps the eligible current value. Both modes can use it until the next attempt. Consecutive shorter results defer refresh by 1, 2, 4, 8 and then 10 seconds plus up to 20% jitter. Entering the stale window permits one earlier attempt. Actual failures follow the separate cooldown below.
+- Failed renewals use cooldown bases of 1, 2, 4, 8 and then 10 seconds plus up to 20% jitter. The cache sends no requests during cooldown. At expiry, it clears the local delay and count once and honors any remaining server delay (up to 60 seconds). The first eligible call starts a shared refresh. Failure restarts cooldown at 1 second. Neither mode returns expired credentials.
+
+### HUMAN sessions
+
+The target application uses `client_credentials` with the personal access token as `client_assertion`. The historical `id-token-bearer` label does not require an ID token. Failover, throttling, timeouts and an HTTP 401/403 alone do not invalidate the login. An explicit application denial or scope revocation blocks only the affected tokens, even in `LENIENT`. If personal refresh fails with `invalid_grant`, Core first looks for rotated credentials from the same login. Only an unrecoverable, invalid login blocks all associated tokens and requires authentication again.
 
 ## Token Exchange
 

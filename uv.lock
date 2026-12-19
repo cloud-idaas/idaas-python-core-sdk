@@ -365,7 +365,7 @@ wheels = [
 
 [[package]]
 name = "cloud-idaas-core"
-version = "0.0.9b0"
+version = "0.0.10b0"
 source = { editable = "." }
 dependencies = [
     { name = "cryptography" },
